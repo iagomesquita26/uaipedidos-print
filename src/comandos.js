@@ -86,13 +86,13 @@ async function executar(cmd) {
       return { status: 'concluido', resultado: 'Fila de impressao limpa' };
 
     case 'testar_impressao': {
-      // 1.3.0: p.modo 'direto' ou 'normal' imprime o teste naquele modo (comparar os dois)
+      // 1.3.0: p.modo 'direto', 'parcial' (Direto com corte parcial) ou 'normal' imprime o teste naquele modo (comparar os dois)
       const r = (ctx.poller && ctx.poller.imprimirTeste) ? await ctx.poller.imprimirTeste(p && p.modo) : { ok: false };
       if (r && r.ok && r.direto_falhou) {
         return { status: 'concluido', resultado: ('O modo Direto falhou e o teste saiu no modo Normal: ' + r.direto_falhou).slice(0, 250) };
       }
       return (r && r.ok)
-        ? { status: 'concluido', resultado: 'Cupom de teste enviado a impressora' + (p && p.modo === 'direto' ? ' (modo Direto)' : '') }
+        ? { status: 'concluido', resultado: 'Cupom de teste enviado a impressora' + (p && (p.modo === 'direto' || p.modo === 'parcial') ? ' (modo Direto)' : '') }
         : { status: 'erro', resultado: (r && r.erro) || 'falha no teste' };
     }
 

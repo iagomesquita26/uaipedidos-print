@@ -260,7 +260,9 @@ function criarPoller({ onLog = () => {}, onStatus = () => {}, onAlertas = () => 
   const falhasDireto = {};
   async function tentarDireto(impressora, copias, direto) {
     const forcado = !!(direto && direto.modo);
-    const querDireto = direto && (forcado ? direto.modo === 'direto' : !!store.getControle().modo_direto);
+    const querDireto = direto && (forcado ? (direto.modo === 'direto' || direto.modo === 'parcial') : !!store.getControle().modo_direto);
+    // Corte parcial: no teste vem do modo pedido ('parcial'); no dia a dia, do computador.
+    const parcial = forcado ? direto.modo === 'parcial' : !!store.getControle().corte_parcial;
     if (!querDireto) return false;
     const chave = String(impressora || '');
     if (!forcado && (falhasDireto[chave] || 0) >= 2) {
@@ -271,11 +273,11 @@ function criarPoller({ onLog = () => {}, onStatus = () => {}, onAlertas = () => 
     try {
       const vias = render.montarVias(direto.det, direto.papel.p, direto.papel.p, direto.escolha);
       const n = render.normalizarCfg(direto.papel.p) || {};
-      const bytes = escpos.montarBytes(vias, escpos.opcoesDoCfg(n, !!store.getControle().corte_parcial));
+      const bytes = escpos.montarBytes(vias, escpos.opcoesDoCfg(n, parcial));
       await printer.imprimirRaw(bytes, { deviceName: impressora, copies: copias, onLog: onLog });
       if (direto.papel.dados) {
         direto.papel.dados.modo = 'direto';
-        if (store.getControle().corte_parcial) direto.papel.dados.corte_parcial = true;
+        if (parcial) direto.papel.dados.corte_parcial = true;
       }
       falhasDireto[chave] = 0;   // um Teste Direto que deu certo tambem destrava
       return true;
@@ -475,7 +477,7 @@ function criarPoller({ onLog = () => {}, onStatus = () => {}, onAlertas = () => 
   async function imprimirTeste(modo) {
     // 1.3.0: modo 'direto' ou 'normal' forca o jeito de imprimir so neste teste
     // (para a loja comparar os dois); sem modo, segue o que vale para o computador.
-    if (modo !== 'direto' && modo !== 'normal') modo = '';
+    if (modo !== 'direto' && modo !== 'parcial' && modo !== 'normal') modo = '';
     const cfg = store.getConfig();
     try {
       // tenta atualizar as preferências para o teste sair com a cara da loja
@@ -484,7 +486,7 @@ function criarPoller({ onLog = () => {}, onStatus = () => {}, onAlertas = () => 
       const escolha = 'ambas';
       const papel = prefsDoPapel();
       const html = render.montarDocumento(render.PEDIDO_EXEMPLO, papel.p, papel.p, escolha);
-      onLog('info', 'Imprimindo cupom de teste' + (modo ? ' (modo ' + (modo === 'direto' ? 'Direto' : 'Normal') + ')' : '') + '...', { tipo: 'teste', impressora: cfg.impressora });
+      onLog('info', 'Imprimindo cupom de teste' + (modo ? ' (modo ' + ({ direto: 'Direto', parcial: 'Direto com corte parcial', normal: 'Normal' })[modo] + ')' : '') + '...', { tipo: 'teste', impressora: cfg.impressora });
       const direto = { det: render.PEDIDO_EXEMPLO, escolha, papel, modo };
       await imprimirComTentativas(html, cfg.impressora, cfg.copiasCozinha, papel.largura, papel.margemImpressora, direto);
       onLog('ok', 'Cupom de teste enviado. Confira se saiu certo na bobina.', { tipo: 'teste', impressora: cfg.impressora, dados: papel.dados });
