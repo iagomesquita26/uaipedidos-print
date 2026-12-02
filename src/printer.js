@@ -303,6 +303,12 @@ const PS_RAW = [
   'Write-Output "UAIRAW_OK"',
 ].join('\r\n');
 
+// Marca de sucesso numa linha propria; aceita BOM (\uFEFF) e espacos em volta,
+// que o PowerShell 5.1 pode colocar com a saida em UTF-8.
+function rawOk(txt) {
+  return String(txt || '').split(/\r?\n/).some(l => l.replace(/^\uFEFF/, '').trim() === 'UAIRAW_OK');
+}
+
 function rodar(cmd, args, env) {
   const { execFile } = require('child_process');
   return new Promise((resolve, reject) => {
@@ -311,7 +317,12 @@ function rodar(cmd, args, env) {
       (err, stdout, stderr) => {
         const out = String(stdout || '');
         const msg = (out + ' ' + String(stderr || '')).replace(/#< CLIXML[\s\S]*/, '').replace(/\s+/g, ' ').trim();
-        if (err) { const e = new Error(msg.slice(0, 300) || err.message); e.stdout = out; reject(e); }
+        if (err) {
+          // Tempo esgotado: parte do cupom pode ja ter saido. O pedido ainda sai pelo
+          // Normal (perder o pedido e pior), mas o aviso deixa isso visivel.
+          const pre = err.killed ? 'o Windows nao respondeu em 60 s (pode ter saido um pedaco do cupom). ' : '';
+          const e = new Error((pre + msg).slice(0, 300) || err.message); e.stdout = out; reject(e);
+        }
         else resolve(out);
       });
   });
@@ -342,8 +353,8 @@ async function imprimirRaw(bytes, opcoes = {}) {
   const dados = n > 1 ? Buffer.concat(Array(n).fill(Buffer.from(bytes))) : Buffer.from(bytes);
   const pasta = fs.mkdtempSync(path.join(os.tmpdir(), 'uaiprint-'));
   const arq = path.join(pasta, 'cupom.bin');
-  fs.writeFileSync(arq, dados);
   try {
+    fs.writeFileSync(arq, dados);
     log('info', 'Enviando no modo Direto para "' + alvo + '", ' + dados.length + ' bytes, ' + n + ' via(s).');
     if (process.platform === 'win32') {
       const ps1 = path.join(pasta, 'raw.ps1');
@@ -356,9 +367,9 @@ async function imprimirRaw(bytes, opcoes = {}) {
           { UAI_IMPRESSORA: alvo, UAI_ARQUIVO: arq });
       } catch (e) {
         // Saiu com erro mas o cupom ja tinha ido inteiro: conta como impresso.
-        if (/^UAIRAW_OK\r?$/m.test(e.stdout || '')) saida = e.stdout; else throw e;
+        if (rawOk(e.stdout)) saida = e.stdout; else throw e;
       }
-      if (!/^UAIRAW_OK\r?$/m.test(saida)) throw new Error(saida.replace(/\s+/g, ' ').trim().slice(0, 300) || 'sem resposta do Windows');
+      if (!rawOk(saida)) throw new Error(saida.replace(/\s+/g, ' ').trim().slice(0, 300) || 'sem resposta do Windows');
     } else {
       // Mac (e Linux): CUPS. "-o raw" entrega os bytes sem filtro de pagina.
       await rodar(fs.existsSync('/usr/bin/lp') ? '/usr/bin/lp' : 'lp', ['-d', alvo, '-o', 'raw', '-t', 'UaiPedidos', arq]);
@@ -367,7 +378,8 @@ async function imprimirRaw(bytes, opcoes = {}) {
   } catch (e) {
     throw new Error('Modo Direto: ' + (e.message || e));
   } finally {
-    try { fs.rmSync(pasta, { recursive: true, force: true }); } catch (e) {}
+    // o antivirus pode segurar o arquivo por um instante: tenta de novo (o cupom tem dados do cliente)
+    try { fs.rmSync(pasta, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch (e) {}
   }
 }
 

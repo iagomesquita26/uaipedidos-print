@@ -49,7 +49,9 @@ function decodificar(s) {
 // linhas, para nao sobrar espaco duplo no lugar delas.
 function textoDe(html) {
   // Como no navegador: quebra de linha crua no HTML e espaco; so o <br> pula linha.
-  const t = decodificar(String(html || '').replace(/[\r\n]+/g, ' ').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]*>/g, ''));
+  const t = decodificar(String(html || '').replace(/[\r\n]+/g, ' ').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]*>/g, ''))
+    // tab e espacos especiais (colados de planilha) viram espaco, como no navegador
+    .replace(/[\t\v\f\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/g, ' ');
   return Array.from(t).filter(ch => ch === '\n' || byteDe(ch, true).length).join('')
     .replace(/[ \t\r]+/g, ' ').replace(/ ?\n ?/g, '\n');
 }
@@ -222,6 +224,8 @@ function montarBytes(vias, opcoes = {}) {
         const rs = /<span([^>]*)>([\s\S]*?)<\/span>/gi;
         let s;
         while ((s = rs.exec(inner))) spans.push(caixa(textoDe(s[2]).trim()));
+        // Formato que nao conhecemos (sem span, mais de 2, texto fora): volta ao Normal.
+        if (!spans.length || spans.length > 2 || textoDe(inner.replace(rs, '')).trim()) throw new Error('formato do cupom desconhecido');
         const esq = spans[0] || '';
         const dir = spans.length > 1 ? spans[spans.length - 1] : '';
         let ld = largura(dir, comAcento);
@@ -258,6 +262,7 @@ function montarBytes(vias, opcoes = {}) {
   avancoMm((Number(opcoes.margemBaixo) || 0) + (Number(opcoes.espacoFim) || 0));
   if (cortar) out.raw(GS, 0x56, 65, 4);              // avanca ate a faca e corta
   else { out.lf(); out.lf(); out.lf(); }
+  out.raw(ESC, 0x40);   // devolve a impressora ao padrao (pagina, espacamento) para outros programas
   return Buffer.from(out.b);
 }
 
