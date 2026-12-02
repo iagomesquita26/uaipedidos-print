@@ -725,7 +725,8 @@ window.criarNucleoImpressao = function (core) {
     async function imprimirSeAutomatico(id, det) {
       // Recua quando o programa UaiPedidos Print esta assumindo (programaOnline),
       // para nao imprimir em dobro.
-      if (!autoCfg.impressao_automatica || autoCfg.programaOnline || !id) return;
+      // (28/11) Impressão automática só pelo programa: o navegador não imprime mais sozinho.
+      return;
       if (impFila.some(d => Number(d.pedido.id) === Number(id))) return;
       let d = det && det.pedido && Number(det.pedido.id) === Number(id) ? det : null;
       if (!d) {

@@ -235,4 +235,140 @@ function imprimirHtml(html, opcoes = {}) {
   });
 }
 
-module.exports = { listarImpressoras, listarImpressorasDetalhado, imprimirHtml };
+
+// ---------- 1.3.0: modo Direto (ESC/POS) ----------
+// Manda bytes prontos (src/escpos.js) direto para a fila da impressora, sem
+// desenhar pagina. Usa a impressora que ja esta instalada: no Windows, a fila do
+// spooler em modo RAW; no Mac, o "lp -o raw" da propria fila. Nao instala nada.
+// Qualquer falha vira erro, e quem chamou volta para o modo Normal (imprimirHtml).
+const ehVirtualNome = (nome) => {
+  const n = String(nome || '').toLowerCase();
+  return n.includes('print to pdf') || n.includes('microsoft xps')
+    || n.includes('xps document') || n.includes('onenote')
+    || n.includes('fax') || n.includes('pdf');
+};
+
+// Script do Windows: abre a fila pelo spooler (winspool) e escreve os bytes com
+// o tipo de dado RAW, que a impressora recebe sem passar pelo driver de pagina.
+// Sucesso e so a linha UAIRAW_OK no stdout: o PowerShell as vezes escreve
+// progresso no stderr, e isso nao pode virar "falhou" (o Normal imprimiria de novo).
+const PS_RAW = [
+  '$ErrorActionPreference = "Stop"',
+  '$ProgressPreference = "SilentlyContinue"',
+  'try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}',
+  "Add-Type -TypeDefinition @'",
+  'using System;',
+  'using System.Runtime.InteropServices;',
+  'public class UaiRaw {',
+  '  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]',
+  '  public class DOCINFO {',
+  '    [MarshalAs(UnmanagedType.LPWStr)] public string pDocName;',
+  '    [MarshalAs(UnmanagedType.LPWStr)] public string pOutputFile;',
+  '    [MarshalAs(UnmanagedType.LPWStr)] public string pDataType;',
+  '  }',
+  '  [DllImport("winspool.drv", EntryPoint = "OpenPrinterW", SetLastError = true, CharSet = CharSet.Unicode)]',
+  '  public static extern bool OpenPrinter(string nome, out IntPtr h, IntPtr pd);',
+  '  [DllImport("winspool.drv", SetLastError = true)] public static extern bool ClosePrinter(IntPtr h);',
+  '  [DllImport("winspool.drv", EntryPoint = "StartDocPrinterW", SetLastError = true, CharSet = CharSet.Unicode)]',
+  '  public static extern int StartDocPrinter(IntPtr h, int nivel, [In, MarshalAs(UnmanagedType.LPStruct)] DOCINFO di);',
+  '  [DllImport("winspool.drv", SetLastError = true)] public static extern bool EndDocPrinter(IntPtr h);',
+  '  [DllImport("winspool.drv", SetLastError = true)] public static extern bool AbortPrinter(IntPtr h);',
+  '  [DllImport("winspool.drv", SetLastError = true)] public static extern bool StartPagePrinter(IntPtr h);',
+  '  [DllImport("winspool.drv", SetLastError = true)] public static extern bool EndPagePrinter(IntPtr h);',
+  '  [DllImport("winspool.drv", SetLastError = true)] public static extern bool WritePrinter(IntPtr h, byte[] b, int n, out int escritos);',
+  '  public static string Enviar(string nome, byte[] dados) {',
+  '    IntPtr h;',
+  '    if (!OpenPrinter(nome, out h, IntPtr.Zero)) return "nao abriu a impressora (erro " + Marshal.GetLastWin32Error() + ")";',
+  '    try {',
+  '      DOCINFO di = new DOCINFO(); di.pDocName = "UaiPedidos"; di.pDataType = "RAW";',
+  '      if (StartDocPrinter(h, 1, di) == 0) return "a impressora recusou o modo RAW (erro " + Marshal.GetLastWin32Error() + ")";',
+  '      bool inteiro = false;',
+  '      try {',
+  '        if (!StartPagePrinter(h)) return "a impressora recusou a pagina (erro " + Marshal.GetLastWin32Error() + ")";',
+  '        int escritos;',
+  '        bool ok = WritePrinter(h, dados, dados.Length, out escritos);',
+  '        int errEscrita = Marshal.GetLastWin32Error();',
+  '        EndPagePrinter(h);',
+  '        if (!ok || escritos != dados.Length) return "envio incompleto (erro " + errEscrita + ")";',
+  '        inteiro = true;',
+  // Cupom pela metade e cancelado no spooler: assim o Normal nao soma um pedaco ao cupom inteiro.
+  '      } finally { if (inteiro) EndDocPrinter(h); else AbortPrinter(h); }',
+  '    } finally { ClosePrinter(h); }',
+  '    return "";',
+  '  }',
+  '}',
+  "'@",
+  '$r = [UaiRaw]::Enviar($env:UAI_IMPRESSORA, [System.IO.File]::ReadAllBytes($env:UAI_ARQUIVO))',
+  'if ($r) { Write-Output $r; exit 2 }',
+  'Write-Output "UAIRAW_OK"',
+].join('\r\n');
+
+function rodar(cmd, args, env) {
+  const { execFile } = require('child_process');
+  return new Promise((resolve, reject) => {
+    // 60 s: o Windows compila o envio a cada cupom, e com antivirus olhando pode demorar.
+    execFile(cmd, args, { env: Object.assign({}, process.env, env || {}), timeout: 60000, windowsHide: true },
+      (err, stdout, stderr) => {
+        const out = String(stdout || '');
+        const msg = (out + ' ' + String(stderr || '')).replace(/#< CLIXML[\s\S]*/, '').replace(/\s+/g, ' ').trim();
+        if (err) { const e = new Error(msg.slice(0, 300) || err.message); e.stdout = out; reject(e); }
+        else resolve(out);
+      });
+  });
+}
+
+async function imprimirRaw(bytes, opcoes = {}) {
+  const { deviceName = '', copies = 1, onLog } = opcoes;
+  const log = (typeof onLog === 'function') ? onLog : function () {};
+  const fs = require('fs'), os = require('os'), path = require('path');
+  if (!bytes || !bytes.length) throw new Error('cupom vazio');
+
+  // Mesma conferencia do modo Normal: impressora existe, nao e virtual.
+  const lista = await listarImpressoras();
+  let alvo = '';
+  if (deviceName) {
+    const achou = lista.find(p => p.nome === deviceName)
+      || lista.find(p => String(p.nome).trim().toLowerCase() === String(deviceName).trim().toLowerCase());
+    if (!achou) throw new Error('impressora "' + deviceName + '" nao encontrada');
+    alvo = achou.nome;
+  } else {
+    // Sem impressora escolhida o Normal usa a padrao do Windows, que pode ser de
+    // folha (A4): o Direto ali sairia como lixo. Entao so com a bobina escolhida.
+    throw new Error('nenhuma impressora escolhida no programa');
+  }
+  if (ehVirtualNome(alvo)) throw new Error('a impressora "' + alvo + '" nao e de bobina');
+
+  const n = Math.max(1, Math.min(10, Number(copies) || 1));
+  const dados = n > 1 ? Buffer.concat(Array(n).fill(Buffer.from(bytes))) : Buffer.from(bytes);
+  const pasta = fs.mkdtempSync(path.join(os.tmpdir(), 'uaiprint-'));
+  const arq = path.join(pasta, 'cupom.bin');
+  fs.writeFileSync(arq, dados);
+  try {
+    log('info', 'Enviando no modo Direto para "' + alvo + '", ' + dados.length + ' bytes, ' + n + ' via(s).');
+    if (process.platform === 'win32') {
+      const ps1 = path.join(pasta, 'raw.ps1');
+      fs.writeFileSync(ps1, '﻿' + PS_RAW, 'utf8');
+      const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      let saida = '';
+      try {
+        saida = await rodar(fs.existsSync(ps) ? ps : 'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ps1],
+          { UAI_IMPRESSORA: alvo, UAI_ARQUIVO: arq });
+      } catch (e) {
+        // Saiu com erro mas o cupom ja tinha ido inteiro: conta como impresso.
+        if (/^UAIRAW_OK\r?$/m.test(e.stdout || '')) saida = e.stdout; else throw e;
+      }
+      if (!/^UAIRAW_OK\r?$/m.test(saida)) throw new Error(saida.replace(/\s+/g, ' ').trim().slice(0, 300) || 'sem resposta do Windows');
+    } else {
+      // Mac (e Linux): CUPS. "-o raw" entrega os bytes sem filtro de pagina.
+      await rodar(fs.existsSync('/usr/bin/lp') ? '/usr/bin/lp' : 'lp', ['-d', alvo, '-o', 'raw', '-t', 'UaiPedidos', arq]);
+    }
+    return true;
+  } catch (e) {
+    throw new Error('Modo Direto: ' + (e.message || e));
+  } finally {
+    try { fs.rmSync(pasta, { recursive: true, force: true }); } catch (e) {}
+  }
+}
+
+module.exports = { listarImpressoras, listarImpressorasDetalhado, imprimirHtml, imprimirRaw };

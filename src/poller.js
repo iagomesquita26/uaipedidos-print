@@ -16,6 +16,7 @@
 const api = require('./api');
 const render = require('./render');
 const printer = require('./printer');
+const escpos = require('./escpos');
 const store = require('./store');
 const alertas = require('./alertas');
 
@@ -231,7 +232,7 @@ function criarPoller({ onLog = () => {}, onStatus = () => {}, onAlertas = () => 
         if (!html) { onLog('aviso', 'Pedido #' + numero + ' sem vias para imprimir.'); }
         else {
           onLog('info', 'Imprimindo o pedido #' + numero + '...', { tipo: 'impressao', pedido: numero, impressora: cfg.impressora });
-          await imprimirComTentativas(html, cfg.impressora, cfg.copiasCozinha, papel.largura, papel.margemImpressora);
+          await imprimirComTentativas(html, cfg.impressora, cfg.copiasCozinha, papel.largura, papel.margemImpressora, { det, escolha, papel });
           onLog('ok', 'Pedido #' + numero + ' enviado para a impressora.', { tipo: 'impressao', pedido: numero, impressora: cfg.impressora, dados: papel.dados });
         }
         store.marcarProcessado(id);
@@ -250,7 +251,49 @@ function criarPoller({ onLog = () => {}, onStatus = () => {}, onAlertas = () => 
     }
   }
 
-  async function imprimirComTentativas(html, impressora, copias, larguraMm, margemImpressora) {
+  // 1.3.0, modo Direto: com a chave do computador ligada (ou num teste pedido no
+  // modo Direto), o cupom vai em ESC/POS, uma tentativa so. Se falhar por qualquer
+  // motivo, avisa e imprime na hora pelo modo Normal, igual a sempre: o pedido
+  // nunca fica sem sair. "direto" = { det, escolha, papel, modo? }.
+  // Depois de 2 falhas seguidas na mesma impressora, o Direto fica de lado ate o
+  // programa reabrir (sem esperar o Windows a cada pedido). O teste forcado sempre tenta.
+  const falhasDireto = {};
+  async function tentarDireto(impressora, copias, direto) {
+    const forcado = !!(direto && direto.modo);
+    const querDireto = direto && (forcado ? direto.modo === 'direto' : !!store.getControle().modo_direto);
+    if (!querDireto) return false;
+    const chave = String(impressora || '');
+    if (!forcado && (falhasDireto[chave] || 0) >= 2) {
+      if (direto.papel.dados) { direto.papel.dados.modo = 'normal'; direto.papel.dados.direto_falhou = 'Direto parado apos 2 falhas'; }
+      return false;
+    }
+    const numero = direto.det && direto.det.pedido ? (direto.det.pedido.numero || direto.det.pedido.id) : undefined;
+    try {
+      const vias = render.montarVias(direto.det, direto.papel.p, direto.papel.p, direto.escolha);
+      const n = render.normalizarCfg(direto.papel.p) || {};
+      const bytes = escpos.montarBytes(vias, escpos.opcoesDoCfg(n, !!store.getControle().corte_parcial));
+      await printer.imprimirRaw(bytes, { deviceName: impressora, copies: copias, onLog: onLog });
+      if (direto.papel.dados) {
+        direto.papel.dados.modo = 'direto';
+        if (store.getControle().corte_parcial) direto.papel.dados.corte_parcial = true;
+      }
+      falhasDireto[chave] = 0;   // um Teste Direto que deu certo tambem destrava
+      return true;
+    } catch (e) {
+      const erro = e.message || String(e);
+      direto.falhou = erro;
+      if (direto.papel.dados) { direto.papel.dados.modo = 'normal'; direto.papel.dados.direto_falhou = erro; }
+      let parou = false;
+      if (!forcado) { falhasDireto[chave] = (falhasDireto[chave] || 0) + 1; parou = falhasDireto[chave] >= 2; }
+      onLog('aviso', 'O modo Direto nao funcionou nesta impressora (' + erro + '). Imprimindo no modo Normal.'
+        + (parou ? ' Depois de 2 falhas seguidas, este computador usa o modo Normal ate o programa ser reaberto.' : ''),
+        { tipo: 'impressao', nivel: 'aviso', pedido: numero, impressora: impressora, dados: { modo_direto_falhou: erro, direto_parado: parou || undefined } });
+      return false;
+    }
+  }
+
+  async function imprimirComTentativas(html, impressora, copias, larguraMm, margemImpressora, direto) {
+    if (await tentarDireto(impressora, copias, direto)) return;
     let ultima = null;
     for (let i = 0; i < 3; i++) {
       try { await printer.imprimirHtml(html, { deviceName: impressora, copies: copias, larguraMm: larguraMm, margemImpressora: !!margemImpressora, onLog: onLog }); return; }
@@ -429,7 +472,10 @@ function criarPoller({ onLog = () => {}, onStatus = () => {}, onAlertas = () => 
   function reiniciar() { iniciar(); }
 
   // Impressão de teste com o pedido de exemplo (não usa a trava do servidor).
-  async function imprimirTeste() {
+  async function imprimirTeste(modo) {
+    // 1.3.0: modo 'direto' ou 'normal' forca o jeito de imprimir so neste teste
+    // (para a loja comparar os dois); sem modo, segue o que vale para o computador.
+    if (modo !== 'direto' && modo !== 'normal') modo = '';
     const cfg = store.getConfig();
     try {
       // tenta atualizar as preferências para o teste sair com a cara da loja
@@ -438,10 +484,11 @@ function criarPoller({ onLog = () => {}, onStatus = () => {}, onAlertas = () => 
       const escolha = 'ambas';
       const papel = prefsDoPapel();
       const html = render.montarDocumento(render.PEDIDO_EXEMPLO, papel.p, papel.p, escolha);
-      onLog('info', 'Imprimindo cupom de teste...', { tipo: 'teste', impressora: cfg.impressora });
-      await imprimirComTentativas(html, cfg.impressora, cfg.copiasCozinha, papel.largura, papel.margemImpressora);
+      onLog('info', 'Imprimindo cupom de teste' + (modo ? ' (modo ' + (modo === 'direto' ? 'Direto' : 'Normal') + ')' : '') + '...', { tipo: 'teste', impressora: cfg.impressora });
+      const direto = { det: render.PEDIDO_EXEMPLO, escolha, papel, modo };
+      await imprimirComTentativas(html, cfg.impressora, cfg.copiasCozinha, papel.largura, papel.margemImpressora, direto);
       onLog('ok', 'Cupom de teste enviado. Confira se saiu certo na bobina.', { tipo: 'teste', impressora: cfg.impressora, dados: papel.dados });
-      return { ok: true };
+      return direto.falhou ? { ok: true, direto_falhou: direto.falhou } : { ok: true };
     } catch (e) {
       onLog('erro', 'Falha no teste: ' + (e.message || e), { tipo: 'teste', nivel: 'erro', dados: { erro: e.message || String(e) } });
       return { ok: false, erro: e.message || String(e) };
@@ -465,7 +512,7 @@ function criarPoller({ onLog = () => {}, onStatus = () => {}, onAlertas = () => 
     const html = render.montarDocumento(det, papel.p, papel.p, escolha);
     if (!html) return { ok: false, erro: 'pedido sem vias para imprimir', numero };
     onLog('info', 'Reimprimindo o pedido #' + numero + ' (pedido do suporte)...', { tipo: 'impressao', pedido: numero, impressora: cfg.impressora });
-    await imprimirComTentativas(html, cfg.impressora, cfg.copiasCozinha, papel.largura, papel.margemImpressora);
+    await imprimirComTentativas(html, cfg.impressora, cfg.copiasCozinha, papel.largura, papel.margemImpressora, { det, escolha, papel });
     onLog('ok', 'Pedido #' + numero + ' reimpresso (segunda via do suporte).', { tipo: 'impressao', pedido: numero, impressora: cfg.impressora, dados: papel.dados });
     return { ok: true, numero: numero };
   }
@@ -565,7 +612,7 @@ function criarPoller({ onLog = () => {}, onStatus = () => {}, onAlertas = () => 
       const html = render.montarDocumento(det, papel.p, papel.p, via);
       if (!html) throw new Error('pedido sem vias para imprimir');
       onLog('info', 'Imprimindo o pedido #' + numero + ' (botao Imprimir do painel)...', { tipo: 'impressao', pedido: numero, impressora: cfg.impressora });
-      await imprimirComTentativas(html, cfg.impressora, cfg.copiasCozinha, papel.largura, papel.margemImpressora);
+      await imprimirComTentativas(html, cfg.impressora, cfg.copiasCozinha, papel.largura, papel.margemImpressora, { det, escolha: via, papel });
       onLog('ok', 'Pedido #' + numero + ' enviado para a impressora (botao Imprimir do painel).', { tipo: 'impressao', pedido: numero, impressora: cfg.impressora, dados: Object.assign({}, papel.dados, extra) });
     } catch (e) {
       const erro = e.message || String(e);
