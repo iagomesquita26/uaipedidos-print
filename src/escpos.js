@@ -262,13 +262,14 @@ function montarBytes(vias, opcoes = {}) {
 }
 
 // Preferencias resolvidas (render.normalizarCfg) para as opcoes acima.
-// corteParcial (do computador, no admin) troca o corte entre as vias por parcial,
-// seja qual for a escolha da loja na aba Impressao.
-function opcoesDoCfg(n, corteParcial) {
+// O corte entre as vias vem da loja ("Corte entre as vias" na aba Impressao):
+// manual (sem corte), auto (corte total) ou parcial (vias presas por um pedacinho).
+// Impressora sem corte parcial costuma fazer corte total ou nao cortar; segue no Direto.
+function opcoesDoCfg(n) {
   const av = (n && n.av) || {};
   return {
     largura: n && n.largura,
-    corteVias: corteParcial ? 'parcial' : (av.corte_vias === 'auto' ? 'auto' : 'manual'),
+    corteVias: (av.corte_vias === 'auto' || av.corte_vias === 'parcial') ? av.corte_vias : 'manual',
     margemTopo: n && n.margem_topo,
     margemBaixo: n && n.margem_baixo,
     espacoFim: Math.min(40, Math.max(0, Number(av.espaco_fim) || 0)),

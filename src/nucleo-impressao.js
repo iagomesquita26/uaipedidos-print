@@ -115,7 +115,9 @@ window.criarNucleoImpressao = function (core) {
       const linhasTopo = mt > 0 ? Math.max(1, Math.round(mt * 3.7795 / alturaLinhaPx)) : 0;
       const topoHtml = linhasTopo ? '<div class="feedpont">' + ('...' + '<br>').repeat(linhasTopo) + '</div>' : '';
       // inner pode ser uma via só (string) ou várias vias (array). Com várias, entre
-      // elas sempre entra o rótulo "CORTE AQUI". Com corte_vias 'auto' entram também o
+      // elas sempre entra o rótulo "CORTE AQUI". Com corte_vias 'auto' (ou 'parcial',
+      // que no modo Normal é igual ao 'auto'; o corte parcial só existe no modo
+      // Direto do programa) entram também o
       // avanço de papel, uma QUEBRA DE PÁGINA (gatilho do corte automático quando o
       // driver corta a cada página) e a margem de topo da próxima via. Com 'manual'
       // (padrão) as vias seguem coladas e as margens ficam só nas pontas do papel.
@@ -124,7 +126,7 @@ window.criarNucleoImpressao = function (core) {
       // num papel só e as margens valem só nas pontas. Entre as vias fica apenas o
       // "CORTE AQUI": no meio do papel a térmica respeita o espaço em branco.
       const paginas = Array.isArray(inner) ? inner : [inner];
-      const sepVias = av.corte_vias === 'auto'
+      const sepVias = (av.corte_vias === 'auto' || av.corte_vias === 'parcial')
         ? '<div class="corte"></div><div class="corte-tx">CORTE AQUI</div>' + feedHtml + '<div class="corte-pg"></div>' + topoHtml
         : '<div class="corte"></div><div class="corte-tx">CORTE AQUI</div>';
       const corpoDoc = topoHtml + paginas.join(sepVias) + feedHtml;
