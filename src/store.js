@@ -115,7 +115,7 @@ if (_cfg.vias !== 'auto') { _cfg.vias = 'auto'; salvarJson(ARQ_CFG, _cfg); }
 const lojaChave = () => String(_cfg.base || '') + '|' + String(_cfg.email || '').toLowerCase();
 const margemGuardada = () => !!(_estado.margemImp && _estado.margemImp.loja === lojaChave() && _estado.margemImp.v);
 let _controle = { bloqueado: false, pausar: false, versao_recomendada: '', alertas: null,
-  margem_impressora: margemGuardada(), loja_aberta: null, manter_acordado: null };
+  margem_impressora: margemGuardada(), loja_aberta: null, manter_acordado: null, modo_direto: false };
 function setControle(c) {
   if (!c || typeof c !== 'object') return;
   _controle = {
@@ -130,6 +130,8 @@ function setControle(c) {
     // (null = servidor sem a 1.2.0 liberada para a loja: nao mexe no descanso)
     loja_aberta: typeof c.loja_aberta === 'boolean' ? c.loja_aberta : null,
     manter_acordado: typeof c.manter_acordado === 'boolean' ? c.manter_acordado : null,
+    // 1.3.0: modo Direto (ESC/POS) ligado para este computador. Desligado = Normal.
+    modo_direto: !!c.modo_direto,
   };
   if (_controle.margem_impressora !== margemGuardada()) {
     _estado.margemImp = { loja: lojaChave(), v: _controle.margem_impressora };
