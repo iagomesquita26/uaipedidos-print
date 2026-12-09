@@ -10,6 +10,26 @@
    contrato provide('uaiCore') continua com exatamente os mesmos
    nomes. Zero mudanca de comportamento: mesma logica, outro arquivo.
    ========================================================== */
+/* Partes do cupom em ordem padrao (Montar o cupom). Fica fora da fabrica para a
+   aba Impressao usar a mesma lista. ordem(salva) devolve a ordem salva limpa:
+   tira o que nao existe e repete, e a parte que faltar volta logo depois da
+   vizinha de cima no padrao. */
+window.uaiCupom = window.uaiCupom || (function () {
+  const partes = ['cab','titulo','numero','tipo','agendado','data_pedido','cliente','telefone','localizador','garcom',
+    'endereco','itens','valores','volumes','pagamento','observacoes','data_impressao','nao_fiscal','rodape'];
+  function ordem(salva) {
+    const ord = [];
+    (Array.isArray(salva) ? salva : []).forEach(id => { if (partes.includes(id) && !ord.includes(id)) ord.push(id); });
+    partes.forEach((id, i) => {
+      if (ord.includes(id)) return;
+      let pos = 0;
+      for (let j = i - 1; j >= 0; j--) { const k = ord.indexOf(partes[j]); if (k >= 0) { pos = k + 1; break; } }
+      ord.splice(pos, 0, id);
+    });
+    return ord;
+  }
+  return { partes, ordem };
+})();
 window.criarNucleoImpressao = function (core) {
   const {
     reactive, api, avisar, estab, autoCfg, pedDet, esperarVozComecar,
@@ -45,10 +65,14 @@ window.criarNucleoImpressao = function (core) {
       garcom_entrega:true, endereco:true, itens_entrega:true, valores_detalhe:true, categoria_entrega:false, descricao_entrega:false,
       precos_entrega:true, adicionais_entrega:true, obs_item_entrega:true, troco:true, pagamento_detalhe:true,
       data_impressao_entrega:false, rodape_entrega:true, fonte_grande_entrega:false,
+      // Montar o cupom: ordem e tamanho das partes por via (null = cupom de sempre).
+      layout:null,
     });
     // Lojas salvas antes da divisão por via: as chaves novas herdam das antigas.
     function herdarAvAntigo(av) {
       const a = Object.assign({}, av);
+      // Cópia própria do layout: mexer na tela sem salvar não pode alterar o salvo.
+      if (a.layout && typeof a.layout === 'object') a.layout = JSON.parse(JSON.stringify(a.layout));
       if (!('observacoes_cozinha' in a) && 'observacoes' in a) a.observacoes_cozinha = a.observacoes;
       if (!('data_cozinha' in a) && 'data' in a) a.data_cozinha = a.data;
       if (!('localizador' in a) && 'telefone' in a) a.localizador = a.telefone;
@@ -281,98 +305,135 @@ window.criarNucleoImpressao = function (core) {
     const linhaNaoFiscal = () => sepImp('margin-top:8px') + '<div class="c" style="font-size:.8em">NAO E DOCUMENTO FISCAL</div>';
     const linhaRodape = av => '<div class="c" style="font-size:.85em; margin-top:6px">' + escHtml(av.rodape_texto) + '</div>';
     const ligado = v => v !== false;
+    // Montar o cupom: cada via e uma lista de partes que o lojista pode trocar de
+    // lugar e mudar de tamanho (impCfg.av.layout.cozinha / .entrega). Sem layout
+    // salvo vale a ordem de sempre, sem nenhum embrulho: o papel sai IGUAL ao de antes.
+    const ordemCupom = window.uaiCupom.ordem;
+    const CUPOM_TAM = { p: '.85em', g: '1.25em', gg: '1.5em' };
+    const CUPOM_SUB = { p: '.75em', g: '1.15em', gg: '1.35em' };
+    const TAM_NOME_COZ = { p: '1em', n: '1.15em', g: '1.45em', gg: '1.75em' };
+    const TAM_NOME_ENT = { p: '.85em', n: '', g: '1.25em', gg: '1.5em' };
+    const tamCupom = t => (t === 'p' || t === 'n' || t === 'g' || t === 'gg') ? t : null;
+    function layoutVia(av, via) {
+      const lay = (av.layout && typeof av.layout === 'object' && av.layout[via] && typeof av.layout[via] === 'object') ? av.layout[via] : null;
+      const tam = (lay && lay.tam && typeof lay.tam === 'object') ? lay.tam : {};
+      const ordem = ordemCupom(lay && lay.ordem);
+      return { ordem, trocada: ordem.join() !== window.uaiCupom.partes.join(), raw: id => tamCupom(tam[id]) };
+    }
+    const estiloSub = t => (t && t !== 'n') ? ' style="font-size:' + CUPOM_SUB[t] + '"' : '';
+    // contato: partes que dividem um unico tracejado em cima (via de entrega).
+    // Numa ordem trocada, tracejado logo no topo ou dois seguidos somem (na ordem
+    // de sempre nada muda: o papel continua igual ao de antes).
+    const SEP_INI = /^<div class="sep"[^>]*><\/div>/, SEP_FIM = /<div class="sep"[^>]*><\/div>$/;
+    function montarVia(inicio, partes, lay, contato) {
+      let h = inicio, antContato = false, semSep = lay.trocada && (!inicio || SEP_FIM.test(inicio));
+      lay.ordem.forEach(id => {
+        const f = partes[id]; if (!f) return;
+        let pedaco = f(); if (!pedaco) return;
+        const ehContato = !!(contato && contato.includes(id));
+        if (ehContato && !antContato && !semSep) h += sepImp('margin-top:6px');
+        else if (semSep) pedaco = pedaco.replace(SEP_INI, '');
+        antContato = ehContato;
+        if (!pedaco) return;
+        semSep = lay.trocada && SEP_FIM.test(pedaco);
+        const t = id === 'itens' ? null : lay.raw(id);
+        h += (t && t !== 'n') ? '<div style="font-size:' + CUPOM_TAM[t] + '">' + pedaco + '</div>' : pedaco;
+      });
+      return h;
+    }
     function viaCozinha(d) {
       const p = d.pedido, itens = d.itens || [], e = p.endereco || null, av = impCfg.av || {};
-      const fItem = av.fonte_grande_cozinha ? '1.45em' : '1.15em';
+      const lay = layoutVia(av, 'cozinha');
+      const fItem = TAM_NOME_COZ[lay.raw('itens_nome') || (av.fonte_grande_cozinha ? 'g' : 'n')];
+      const sOpc = estiloSub(lay.raw('itens_adic')), sObs = estiloSub(lay.raw('itens_obs'));
       let h = '';
       if (Number(p.teste)) h += '<div class="c b" style="font-size:1.15em">*** PEDIDO DE TESTE ***</div>' + sepImp();
-      if (ligado(av.cab_cozinha)) h += cabecalhoImp();
-      if (ligado(av.titulo_cozinha)) h += '<div class="c b">COZINHA</div>' + sepImp();
-      h += '<div class="c b" style="font-size:1.9em; margin:4px 0">PEDIDO Nº ' + escHtml(p.numero) + '</div>';
-      // Pedido de mesa sempre mostra a mesa: sem ela a cozinha não sabe para onde vai.
-      if (ligado(av.tipo_cozinha) || p.tipo === 'mesa') h += '<div class="c b">' + tipoImp(p) + '</div>';
-      if (ligado(av.agendado_cozinha) && p.agendado_para) h += '<div class="c b" style="font-size:1.25em; margin:2px 0">AGENDADO: ' + escHtml(fmtDataFull(p.agendado_para)) + '</div>';
-      if (av.data_pedido_cozinha && p.criado_em) h += '<div class="c" style="font-size:.85em">' + escHtml(fmtDataFull(p.criado_em)) + '</div>';
-      if (ligado(av.cliente_cozinha)) h += '<div class="c">Cliente: ' + escHtml(primeiroNome(p.cliente_nome)) + '</div>';
-      if (av.telefone_cozinha && p.cliente_telefone) h += '<div class="c">Telefone: ' + escHtml(p.cliente_telefone) + '</div>';
-      if (av.localizador_cozinha && p.uairango && p.uairango.localizer) h += '<div class="c">Localizador: ' + escHtml(p.uairango.localizer) + '</div>';
-      if (ligado(av.garcom_cozinha) && p.garcom_nome) h += '<div class="c">Garçom: ' + escHtml(p.garcom_nome) + '</div>';
-      // Na cozinha o endereço só faz sentido no pedido de entrega (mesa e retirada já
-      // aparecem no tipo do pedido).
-      if (av.endereco_cozinha && p.tipo !== 'mesa' && p.tipo !== 'retirada') h += sepImp('margin-top:6px') + blocoEndereco(e, ligado(av.endereco_completo_cozinha));
-      if (ligado(av.itens_cozinha)) h += sepImp('margin-top:4px');
-      let catAtual = null;
-      if (ligado(av.itens_cozinha)) itens.forEach(it => {
-        if (ligado(av.categoria)) { const cat = String(it.categoria || '').trim(); if (cat && cat !== catAtual) { h += '<div class="cat">' + escHtml(cat) + '</div>'; catAtual = cat; } }
-        if (av.precos_cozinha) h += '<div class="lin it b" style="font-size:' + fItem + '"><span>' + escHtml(it.quantidade) + 'x ' + escHtml(it.nome) + '</span><span class="v">' + moeda(it.total) + '</span></div>';
-        else h += '<div class="it b" style="font-size:' + fItem + '">' + escHtml(it.quantidade) + 'x ' + escHtml(it.nome) + '</div>';
-        if (ligado(av.descricao) && it.descricao) h += '<div class="desc">' + escHtml(String(it.descricao).trim().slice(0, 400)) + '</div>';
-        if (ligado(av.adicionais_cozinha)) (it.opcoes || []).forEach(op => { h += '<div class="opc">+ ' + (Number(op.quantidade) > 1 ? escHtml(op.quantidade) + 'x ' : '') + escHtml(op.opcao_nome) + '</div>'; });
-        if (ligado(av.obs_item_cozinha) && it.observacao) h += '<div class="obs">OBS: ' + escHtml(it.observacao) + '</div>';
-      });
-      if (av.valores_cozinha) h += blocoValores(p, ligado(av.valores_detalhe_cozinha));
-      if (av.volumes_cozinha) h += linhaVolumes(itens);
-      if (av.pagamento_cozinha) h += blocoPagamento(d, p, ligado(av.troco_cozinha), ligado(av.pagamento_detalhe_cozinha));
-      if (ligado(av.observacoes_cozinha) && p.observacoes) { h += sepImp('margin-top:8px') + '<div class="c b">OBSERVACOES DO PEDIDO</div><div class="c" style="text-transform:uppercase">' + escHtml(p.observacoes) + '</div>'; }
-      if (ligado(av.data_cozinha)) h += linhaImpresso();
-      if (av.nao_fiscal_cozinha) h += linhaNaoFiscal();
-      if (ligado(av.rodape_cozinha) && av.rodape_texto) h += linhaRodape(av);
+      h = montarVia(h, {
+        cab: () => ligado(av.cab_cozinha) ? cabecalhoImp() : '',
+        titulo: () => ligado(av.titulo_cozinha) ? '<div class="c b">COZINHA</div>' + sepImp() : '',
+        numero: () => '<div class="c b" style="font-size:1.9em; margin:4px 0">PEDIDO Nº ' + escHtml(p.numero) + '</div>',
+        // Pedido de mesa sempre mostra a mesa: sem ela a cozinha não sabe para onde vai.
+        tipo: () => (ligado(av.tipo_cozinha) || p.tipo === 'mesa') ? '<div class="c b">' + tipoImp(p) + '</div>' : '',
+        agendado: () => (ligado(av.agendado_cozinha) && p.agendado_para) ? '<div class="c b" style="font-size:1.25em; margin:2px 0">AGENDADO: ' + escHtml(fmtDataFull(p.agendado_para)) + '</div>' : '',
+        data_pedido: () => (av.data_pedido_cozinha && p.criado_em) ? '<div class="c" style="font-size:.85em">' + escHtml(fmtDataFull(p.criado_em)) + '</div>' : '',
+        cliente: () => ligado(av.cliente_cozinha) ? '<div class="c">Cliente: ' + escHtml(primeiroNome(p.cliente_nome)) + '</div>' : '',
+        telefone: () => (av.telefone_cozinha && p.cliente_telefone) ? '<div class="c">Telefone: ' + escHtml(p.cliente_telefone) + '</div>' : '',
+        localizador: () => (av.localizador_cozinha && p.uairango && p.uairango.localizer) ? '<div class="c">Localizador: ' + escHtml(p.uairango.localizer) + '</div>' : '',
+        garcom: () => (ligado(av.garcom_cozinha) && p.garcom_nome) ? '<div class="c">Garçom: ' + escHtml(p.garcom_nome) + '</div>' : '',
+        // Na cozinha o endereço só faz sentido no pedido de entrega (mesa e retirada já
+        // aparecem no tipo do pedido).
+        endereco: () => (av.endereco_cozinha && p.tipo !== 'mesa' && p.tipo !== 'retirada') ? sepImp('margin-top:6px') + blocoEndereco(e, ligado(av.endereco_completo_cozinha)) : '',
+        itens: () => {
+          if (!ligado(av.itens_cozinha)) return '';
+          let s = sepImp('margin-top:4px'), catAtual = null;
+          itens.forEach(it => {
+            if (ligado(av.categoria)) { const cat = String(it.categoria || '').trim(); if (cat && cat !== catAtual) { s += '<div class="cat">' + escHtml(cat) + '</div>'; catAtual = cat; } }
+            if (av.precos_cozinha) s += '<div class="lin it b" style="font-size:' + fItem + '"><span>' + escHtml(it.quantidade) + 'x ' + escHtml(it.nome) + '</span><span class="v">' + moeda(it.total) + '</span></div>';
+            else s += '<div class="it b" style="font-size:' + fItem + '">' + escHtml(it.quantidade) + 'x ' + escHtml(it.nome) + '</div>';
+            if (ligado(av.descricao) && it.descricao) s += '<div class="desc">' + escHtml(String(it.descricao).trim().slice(0, 400)) + '</div>';
+            if (ligado(av.adicionais_cozinha)) (it.opcoes || []).forEach(op => { s += '<div class="opc"' + sOpc + '>+ ' + (Number(op.quantidade) > 1 ? escHtml(op.quantidade) + 'x ' : '') + escHtml(op.opcao_nome) + '</div>'; });
+            if (ligado(av.obs_item_cozinha) && it.observacao) s += '<div class="obs"' + sObs + '>OBS: ' + escHtml(it.observacao) + '</div>';
+          });
+          return s;
+        },
+        valores: () => av.valores_cozinha ? blocoValores(p, ligado(av.valores_detalhe_cozinha)) : '',
+        volumes: () => av.volumes_cozinha ? linhaVolumes(itens) : '',
+        pagamento: () => av.pagamento_cozinha ? blocoPagamento(d, p, ligado(av.troco_cozinha), ligado(av.pagamento_detalhe_cozinha)) : '',
+        observacoes: () => (ligado(av.observacoes_cozinha) && p.observacoes) ? sepImp('margin-top:8px') + '<div class="c b">OBSERVACOES DO PEDIDO</div><div class="c" style="text-transform:uppercase">' + escHtml(p.observacoes) + '</div>' : '',
+        data_impressao: () => ligado(av.data_cozinha) ? linhaImpresso() : '',
+        nao_fiscal: () => av.nao_fiscal_cozinha ? linhaNaoFiscal() : '',
+        rodape: () => (ligado(av.rodape_cozinha) && av.rodape_texto) ? linhaRodape(av) : '',
+      }, lay);
       return { titulo: 'Via cozinha - pedido ' + escHtml(p.numero), corpo: h, fonte: 13 };
     }
     function viaMotoboy(d) {
       const p = d.pedido, itens = d.itens || [], e = p.endereco || null, av = impCfg.av || {};
+      const lay = layoutVia(av, 'entrega');
+      const nomeT = TAM_NOME_ENT[lay.raw('itens_nome') || (av.fonte_grande_entrega ? 'g' : 'n')];
+      const fIt = nomeT ? ' style="font-size:' + nomeT + '"' : '';
+      const sOpc = estiloSub(lay.raw('itens_adic')), sObs = estiloSub(lay.raw('itens_obs'));
       let h = '';
       if (Number(p.teste)) h += '<div class="c b" style="font-size:1.3em">*** PEDIDO DE TESTE ***</div>' + sepImp();
-      if (ligado(av.cab_entrega)) h += cabecalhoImp('1.1em');
-      if (av.titulo_entrega) h += '<div class="c b">VIA DO CLIENTE</div>' + sepImp();
-      h += '<div class="c b" style="font-size:1.9em; margin:4px 0">PEDIDO Nº ' + escHtml(p.numero) + '</div>';
-      if (ligado(av.tipo_entrega)) h += '<div class="c b">' + tipoImp(p) + '</div>';
-      if (ligado(av.agendado_entrega) && p.agendado_para) h += '<div class="c b" style="font-size:1.25em; margin:2px 0">AGENDADO: ' + escHtml(fmtDataFull(p.agendado_para)) + '</div>';
-      if (ligado(av.data) && p.criado_em) h += '<div class="c" style="font-size:.85em">' + escHtml(fmtDataFull(p.criado_em)) + '</div>';
-      const temTel = ligado(av.telefone) && p.cliente_telefone;
-      // Pedido do UaiRango: o telefone vem mascarado, entao imprime o localizador para completar a ligacao.
-      const temLoc = ligado(av.localizador) && p.uairango && p.uairango.localizer;
-      const temGarcom = ligado(av.garcom_entrega) && p.garcom_nome;
-      if (ligado(av.cliente_entrega) || temTel || temLoc || temGarcom) {
-        h += sepImp('margin-top:6px');
-        if (ligado(av.cliente_entrega)) {
-          h += '<div class="c b" style="font-size:.9em">CLIENTE</div>';
-          h += '<div class="c b" style="font-size:1.5em">' + escHtml(p.cliente_nome || '') + '</div>';
-        }
-        if (temTel) h += '<div class="c b" style="font-size:1.4em">' + escHtml(p.cliente_telefone) + '</div>';
-        if (temLoc) h += '<div class="c" style="font-size:1.05em">Localizador: ' + escHtml(p.uairango.localizer) + '</div>';
-        if (temGarcom) h += '<div class="c" style="font-size:1.05em">Garçom: ' + escHtml(p.garcom_nome) + '</div>';
-      }
-      if (p.tipo === 'mesa') {
-        h += sepImp('margin-top:6px');
-        h += '<div class="c b" style="font-size:1.5em; margin:8px 0">' + tipoImp(p) + '</div>';
-      } else if (p.tipo === 'retirada') {
-        h += sepImp('margin-top:6px');
-        h += '<div class="c b" style="font-size:1.5em; margin:8px 0">RETIRADA NO BALCAO</div>';
-      } else if (ligado(av.endereco)) {
-        h += sepImp('margin-top:6px') + blocoEndereco(e, ligado(av.endereco_completo));
-      }
-      if (ligado(av.itens_entrega)) {
-        const comPreco = ligado(av.precos_entrega);
-        const fIt = av.fonte_grande_entrega ? ' style="font-size:1.25em"' : '';
-        h += sepImp('margin-top:6px') + '<div class="c b" style="font-size:.9em">ITENS</div>';
-        let catAtual = null;
-        itens.forEach(it => {
-          if (av.categoria_entrega) { const cat = String(it.categoria || '').trim(); if (cat && cat !== catAtual) { h += '<div class="cat">' + escHtml(cat) + '</div>'; catAtual = cat; } }
-          if (comPreco) h += '<div class="lin it"' + fIt + '><span>' + escHtml(it.quantidade) + 'x ' + escHtml(it.nome) + '</span><span class="v">' + moeda(it.total) + '</span></div>';
-          else h += '<div class="it"' + fIt + '>' + escHtml(it.quantidade) + 'x ' + escHtml(it.nome) + '</div>';
-          if (av.descricao_entrega && it.descricao) h += '<div class="desc">' + escHtml(String(it.descricao).trim().slice(0, 400)) + '</div>';
-          if (ligado(av.adicionais_entrega)) (it.opcoes || []).forEach(op => { h += '<div class="opc">+ ' + (Number(op.quantidade) > 1 ? escHtml(op.quantidade) + 'x ' : '') + escHtml(op.opcao_nome) + (comPreco && Number(op.preco_extra) > 0 ? ' (+' + moeda(op.preco_extra) + ')' : '') + '</div>'; });
-          if (ligado(av.obs_item_entrega) && it.observacao) h += '<div class="obs">OBS: ' + escHtml(it.observacao) + '</div>';
-        });
-      }
-      if (ligado(av.valores)) h += blocoValores(p, ligado(av.valores_detalhe));
-      if (ligado(av.volumes)) h += linhaVolumes(itens);
-      if (ligado(av.pagamento)) h += blocoPagamento(d, p, ligado(av.troco), ligado(av.pagamento_detalhe));
-      if (ligado(av.observacoes) && p.observacoes) h += sepImp('margin-top:6px') + '<div class="c b" style="font-size:.9em">OBSERVACOES</div><div class="c" style="text-transform:uppercase">' + escHtml(p.observacoes) + '</div>';
-      if (av.data_impressao_entrega) h += linhaImpresso();
-      if (ligado(av.nao_fiscal)) h += linhaNaoFiscal();
-      if (ligado(av.rodape_entrega) && av.rodape_texto) h += linhaRodape(av);
+      h = montarVia(h, {
+        cab: () => ligado(av.cab_entrega) ? cabecalhoImp('1.1em') : '',
+        titulo: () => av.titulo_entrega ? '<div class="c b">VIA DO CLIENTE</div>' + sepImp() : '',
+        numero: () => '<div class="c b" style="font-size:1.9em; margin:4px 0">PEDIDO Nº ' + escHtml(p.numero) + '</div>',
+        tipo: () => ligado(av.tipo_entrega) ? '<div class="c b">' + tipoImp(p) + '</div>' : '',
+        agendado: () => (ligado(av.agendado_entrega) && p.agendado_para) ? '<div class="c b" style="font-size:1.25em; margin:2px 0">AGENDADO: ' + escHtml(fmtDataFull(p.agendado_para)) + '</div>' : '',
+        data_pedido: () => (ligado(av.data) && p.criado_em) ? '<div class="c" style="font-size:.85em">' + escHtml(fmtDataFull(p.criado_em)) + '</div>' : '',
+        cliente: () => ligado(av.cliente_entrega) ? '<div class="c b" style="font-size:.9em">CLIENTE</div><div class="c b" style="font-size:1.5em">' + escHtml(p.cliente_nome || '') + '</div>' : '',
+        telefone: () => (ligado(av.telefone) && p.cliente_telefone) ? '<div class="c b" style="font-size:1.4em">' + escHtml(p.cliente_telefone) + '</div>' : '',
+        // Pedido do UaiRango: o telefone vem mascarado, entao imprime o localizador para completar a ligacao.
+        localizador: () => (ligado(av.localizador) && p.uairango && p.uairango.localizer) ? '<div class="c" style="font-size:1.05em">Localizador: ' + escHtml(p.uairango.localizer) + '</div>' : '',
+        garcom: () => (ligado(av.garcom_entrega) && p.garcom_nome) ? '<div class="c" style="font-size:1.05em">Garçom: ' + escHtml(p.garcom_nome) + '</div>' : '',
+        // Mesa e retirada sempre aparecem; o endereço só no pedido de entrega.
+        endereco: () => {
+          if (p.tipo === 'mesa') return sepImp('margin-top:6px') + '<div class="c b" style="font-size:1.5em; margin:8px 0">' + tipoImp(p) + '</div>';
+          if (p.tipo === 'retirada') return sepImp('margin-top:6px') + '<div class="c b" style="font-size:1.5em; margin:8px 0">RETIRADA NO BALCAO</div>';
+          return ligado(av.endereco) ? sepImp('margin-top:6px') + blocoEndereco(e, ligado(av.endereco_completo)) : '';
+        },
+        itens: () => {
+          if (!ligado(av.itens_entrega)) return '';
+          const comPreco = ligado(av.precos_entrega);
+          let s = sepImp('margin-top:6px') + '<div class="c b" style="font-size:.9em">ITENS</div>', catAtual = null;
+          itens.forEach(it => {
+            if (av.categoria_entrega) { const cat = String(it.categoria || '').trim(); if (cat && cat !== catAtual) { s += '<div class="cat">' + escHtml(cat) + '</div>'; catAtual = cat; } }
+            if (comPreco) s += '<div class="lin it"' + fIt + '><span>' + escHtml(it.quantidade) + 'x ' + escHtml(it.nome) + '</span><span class="v">' + moeda(it.total) + '</span></div>';
+            else s += '<div class="it"' + fIt + '>' + escHtml(it.quantidade) + 'x ' + escHtml(it.nome) + '</div>';
+            if (av.descricao_entrega && it.descricao) s += '<div class="desc">' + escHtml(String(it.descricao).trim().slice(0, 400)) + '</div>';
+            if (ligado(av.adicionais_entrega)) (it.opcoes || []).forEach(op => { s += '<div class="opc"' + sOpc + '>+ ' + (Number(op.quantidade) > 1 ? escHtml(op.quantidade) + 'x ' : '') + escHtml(op.opcao_nome) + (comPreco && Number(op.preco_extra) > 0 ? ' (+' + moeda(op.preco_extra) + ')' : '') + '</div>'; });
+            if (ligado(av.obs_item_entrega) && it.observacao) s += '<div class="obs"' + sObs + '>OBS: ' + escHtml(it.observacao) + '</div>';
+          });
+          return s;
+        },
+        valores: () => ligado(av.valores) ? blocoValores(p, ligado(av.valores_detalhe)) : '',
+        volumes: () => ligado(av.volumes) ? linhaVolumes(itens) : '',
+        pagamento: () => ligado(av.pagamento) ? blocoPagamento(d, p, ligado(av.troco), ligado(av.pagamento_detalhe)) : '',
+        observacoes: () => (ligado(av.observacoes) && p.observacoes) ? sepImp('margin-top:6px') + '<div class="c b" style="font-size:.9em">OBSERVACOES</div><div class="c" style="text-transform:uppercase">' + escHtml(p.observacoes) + '</div>' : '',
+        data_impressao: () => av.data_impressao_entrega ? linhaImpresso() : '',
+        nao_fiscal: () => ligado(av.nao_fiscal) ? linhaNaoFiscal() : '',
+        rodape: () => (ligado(av.rodape_entrega) && av.rodape_texto) ? linhaRodape(av) : '',
+      }, lay, ['cliente', 'telefone', 'localizador', 'garcom']);
       return { titulo: 'Via entrega - pedido ' + escHtml(p.numero), corpo: h, fonte: 13 };
     }
     /* Página de teste / calibração do assistente de configuração.
@@ -439,7 +500,12 @@ window.criarNucleoImpressao = function (core) {
     // para ele e sai igual à impressão automática. Senão, abre a janela do navegador.
     async function imprimirManual(via) {
       const d = pedDet.value; if (!d || !d.pedido) return;
-      if (await imprimirPeloPrograma(d, via)) {
+      // Cupom montado (Montar o cupom): só o programa 1.4.0 ou mais novo desenha o
+      // cupom montado; com um programa mais antigo a via sai pelo navegador para
+      // bater com a simulação.
+      const lay = (impCfg.av && impCfg.av.layout) || {};
+      const montado = via === 'cozinha' ? !!lay.cozinha : via === 'motoboy' ? !!lay.entrega : !!(lay.cozinha || lay.entrega);
+      if (await imprimirPeloPrograma(d, via, montado ? '1.4.0' : '')) {
         avisar('Pedido #' + (d.pedido.numero || d.pedido.id) + ' enviado para o UaiPedidos Print.', 'info');
         anotarImpressaoPrograma(d, via);
         return;
@@ -472,7 +538,12 @@ window.criarNucleoImpressao = function (core) {
         setTimeout(() => avisar('Se este é o computador da impressora, abra a aba Impressão e clique em "Verificar este computador". Assim o cupom sai igual ao automático.', 'info'), 1500);
       } catch (e) {}
     }
-    let progPorta = 0, progVisto = 0;
+    let progPorta = 0, progVisto = 0, progVersao = '';
+    const progVersaoMenor = (a, b) => {
+      const x = String(a || '0').split('.').map(Number), y = String(b).split('.').map(Number);
+      for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0); }
+      return false;
+    };
     function progConhecido() {
       try { return typeof window !== 'undefined' && typeof fetch === 'function' && !!window.localStorage.getItem('uai_print_pc'); }
       catch (e) { return false; }
@@ -491,18 +562,21 @@ window.criarNucleoImpressao = function (core) {
           const r = await progFetch('http://127.0.0.1:' + p + '/ping', null, 700);
           if (!r.ok) return 0;
           const j = await r.json();
-          return (j && j.app === 'uaipedidos-print' && j.imprime && Number(j.estabelecimento_id) === eid) ? p : 0;
+          return (j && j.app === 'uaipedidos-print' && j.imprime && Number(j.estabelecimento_id) === eid) ? { p, v: String(j.versao || '') } : 0;
         } catch (e) { return 0; }
       }));
-      progPorta = achados.find(Boolean) || 0;
+      const achado = achados.find(Boolean);
+      progPorta = achado ? achado.p : 0;
+      progVersao = achado ? achado.v : '';
       progVisto = progPorta ? Date.now() : 0;
       return progPorta;
     }
-    async function imprimirPeloPrograma(d, via) {
+    async function imprimirPeloPrograma(d, via, versaoMin) {
       if (!progConhecido()) return false;
       try {
         const porta = await progAchar();
         if (!porta) return false;
+        if (versaoMin && progVersaoMenor(progVersao, versaoMin)) return false;
         const r = await progFetch('http://127.0.0.1:' + porta + '/imprimir', {
           method:'POST', headers:{ 'Content-Type':'application/json' },
           body: JSON.stringify({ pedido_id: Number(d.pedido.id), via, estabelecimento_id: Number(estabIdAtual()) || 0 }),

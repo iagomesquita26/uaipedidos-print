@@ -13,8 +13,11 @@
  * Canal de comandos (1.0.8): o mesmo "controle" pode trazer "comandos" (reimprimir,
  * limpar fila, testar, aplicar config, coletar diagnostico, reiniciar, atualizar).
  * O modulo comandos executa cada um e a telemetria devolve o resultado no proximo
- * sinal de vida. A atualizacao nunca roda sozinha: so pelo botao do lojista ou por
- * um comando explicito do suporte.
+ * sinal de vida.
+ *
+ * Atualizar sozinho (1.4.0): com a versao nova oferecida pelo servidor (com a
+ * assinatura do arquivo), o programa se atualiza com a loja fechada, ou na hora
+ * pelo "Atualizar agora" do painel. Detalhes em atualizador.js.
  */
 const path = require('path');
 const os = require('os');
@@ -30,6 +33,7 @@ let telemetria = null;
 let comandos = null;
 let alertas = null;   // aviso de pedido novo e alarme (1.1.0)
 let sinalLocal = null; // "este computador" para o painel aberto neste PC (1.1.0)
+let atualizador = null; // atualizar sozinho (1.4.0)
 const logs = [];           // histórico curto de mensagens
 const MAX_LOGS = 250;
 
@@ -174,6 +178,16 @@ function abrirPaginaInstalacao() {
 // passo a passo (o lojista baixa e instala a mao).
 let atualizando = false;
 async function atualizarAgora(origem) {
+  // 1.4.0: com a versao nova oferecida pelo servidor, troca sozinho (baixa, confere
+  // a assinatura, fecha e abre de novo). O comando do painel chama r.sair() depois
+  // de guardar o resultado; o botao e o menu saem na hora.
+  if (atualizador) {
+    const r = await atualizador.agora(origem);
+    if (r) {
+      if (r.ok && origem !== 'comando') r.sair();
+      return r;
+    }
+  }
   if (atualizando) return { ok: false, erro: 'ja em andamento' };
   atualizando = true;
   try {
@@ -411,7 +425,9 @@ function aoReceberControle(ctrl) {
   // Aviso de versao nova: so uma vez por versao recomendada.
   try {
     const rec = ctrl && ctrl.versao_recomendada;
-    if (rec && versaoMaior(rec, app.getVersion()) && rec !== ultimaVersaoAvisada) {
+    // 1.4.0: se vai atualizar sozinho, nao pede para ninguem baixar nada
+    const sozinho = !!(ctrl && ctrl.atualizacao && ctrl.atualizacao.auto && atualizador && !atualizador.podeTrocarSozinho());
+    if (rec && !sozinho && versaoMaior(rec, app.getVersion()) && rec !== ultimaVersaoAvisada) {
       ultimaVersaoAvisada = rec;
       avisarNovaVersao(rec);
     }
@@ -523,6 +539,11 @@ app.whenReady().then(() => {
     onComandos: comandos.processar,
   });
   registrarLog('info', 'UaiPedidos Print iniciado (versao ' + app.getVersion() + ').', { tipo: 'inicio' });
+  // 1.4.0: atualizar sozinho. Confere se a troca anterior deu certo e, a cada
+  // minuto, ve se e hora de atualizar (loja fechada, nada na fila).
+  atualizador = require('./atualizador').criarAtualizador({ app, store, getPoller: () => poller, registrarLog, versaoMaior });
+  try { atualizador.conferirAoAbrir(); } catch (e) {}
+  setInterval(() => { atualizador.talvez().catch(() => {}); }, 60 * 1000);
   coletarAmbiente('inicio');
   // Reconfere o ambiente (impressoras, driver padrao, etc.) a cada 30 min.
   setInterval(() => { coletarAmbiente('rotina'); }, 30 * 60 * 1000);
@@ -544,7 +565,8 @@ app.whenReady().then(() => {
   if (configurado) {
     poller.iniciar();
     // se não foi aberto escondido pelo autostart, mostra a janela
-    if (!app.getLoginItemSettings().wasOpenedAsHidden) criarJanela();
+    // (aberto de novo pela atualizacao automatica tambem fica so na bandeja)
+    if (!app.getLoginItemSettings().wasOpenedAsHidden && !process.argv.includes(atualizador.ARG_APOS)) criarJanela();
     else registrarLog('info', 'Iniciado em segundo plano.');
   } else {
     criarJanela();

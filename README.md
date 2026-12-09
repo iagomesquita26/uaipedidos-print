@@ -63,6 +63,8 @@ src/
   poller.js    laço de verificação e fila de impressão
   printer.js   impressão silenciosa
   store.js     configurações e estado, com segredos cifrados
+  escpos.js    modo Direto (ESC/POS), com régua de letras por linha (1.4.0)
+  atualizador.js  atualizar sozinho: baixa do site, confere sha256 e troca (1.4.0)
 ui/            tela de configuração (HTML, CSS, JS)
 assets/        ícones
 build/         icon.png usado pela montagem
@@ -77,3 +79,6 @@ gen-icons.js   gera os ícones (roda com: node gen-icons.js)
   impressão automática no painel para não haver disputa de vias.
 - A impressora térmica deve estar instalada no sistema, com o tamanho de papel
   (58 mm ou 80 mm) configurado no driver, do mesmo jeito que já é hoje.
+- Desde a 1.4.0 o programa se atualiza sozinho quando o site oferece uma versão
+  nova com o arquivo `.sha256` ao lado do instalador. Na dúvida (tamanho, sha256,
+  pasta sem permissão), ele fica na versão de antes e a loja baixa à mão.

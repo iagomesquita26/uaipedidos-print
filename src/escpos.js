@@ -14,6 +14,11 @@
  *   c (centro), b (negrito), sep (tracejado), cat (categoria), it (item),
  *   desc, opc, obs, lin (texto a esquerda e valor a direita), feedpont.
  *   style="font-size:Xem" vira letra dupla (altura e/ou largura).
+ *
+ * 1.4.0 (Montar o cupom): a parte com tamanho escolhido vem dentro de UMA div
+ * so com font-size (<div style="font-size:1.25em">...</div>). Esse embrulho e
+ * aberto e o tamanho dele multiplica o das divs de dentro. Mais niveis que isso
+ * continuam sendo formato desconhecido (o Normal imprime).
  */
 
 // ---------- texto ----------
@@ -124,13 +129,15 @@ function tamanhoDe(em) {
   return { w: 1, h: 1 };
 }
 
-function atributos(attrs) {
+function atributos(attrs, mult) {
   const cls = ((attrs.match(/class="([^"]*)"/) || [])[1] || '').split(/\s+/).filter(Boolean);
   const style = (attrs.match(/style="([^"]*)"/) || [])[1] || '';
   const tem = c => cls.indexOf(c) >= 0;
   const fs = style.match(/font-size:\s*([\d.]+)em/);
-  let em = fs ? Number(fs[1]) : 1;
-  if (tem('opc') || tem('obs') || tem('cat')) em = Math.min(em, 0.9);
+  // Adicional, observacao e categoria saem menores no papel; com tamanho escolhido
+  // na loja (Montar o cupom) vale o escolhido.
+  let em = fs ? Number(fs[1]) : ((tem('opc') || tem('obs') || tem('cat')) ? 0.9 : 1);
+  em *= (Number(mult) > 0 ? Number(mult) : 1);
   const al = style.match(/text-align:\s*(left|center|right)/);
   return {
     tem,
@@ -155,7 +162,50 @@ function atributos(attrs) {
  *   compacto     linhas mais juntas (densidade compacta)
  *   acentos      true (padrao): pagina 850 com acentos; false: tudo sem acento
  *   cortar       true (padrao): corta o papel no fim
+ *   regua        true: comeca com a regua de letras por linha (teste do Direto)
  */
+// Embrulho do Montar o cupom: div sem classe, so com font-size em "em".
+function embrulho(attrs) {
+  const m = /^\s*style="\s*font-size:\s*([\d.]+)em;?\s*"\s*$/.exec(attrs);
+  return m ? Number(m[1]) : 0;
+}
+// Lista plana das divs de uma via ({attrs, inner, mult}). Texto fora de uma div,
+// div dentro de div (fora o embrulho) ou tag sem par: o cupom mudou de formato.
+// Em vez de sumir com parte do pedido so no Direto, desiste e o Normal imprime.
+function divsDe(corpo, mult, nivel) {
+  const desconhecido = () => { throw new Error('formato do cupom desconhecido'); };
+  const sobra = t => { if (textoDe(t).trim()) desconhecido(); };
+  const lista = [];
+  const re = /<(\/?)div\b([^>]*)>/gi;
+  let m, prof = 0, attrs = '', abre = 0, fimAnt = 0;
+  while ((m = re.exec(corpo))) {
+    if (!m[1]) {
+      if (prof === 0) { sobra(corpo.slice(fimAnt, m.index)); attrs = m[2]; abre = re.lastIndex; }
+      prof++;
+      continue;
+    }
+    if (prof === 0) desconhecido();
+    prof--;
+    if (prof > 0) continue;
+    const inner = corpo.slice(abre, m.index);
+    fimAnt = re.lastIndex;
+    if (/<div\b/i.test(inner)) {
+      const em = embrulho(attrs);
+      if (!em || nivel > 0) desconhecido();
+      divsDe(inner, mult * em, nivel + 1).forEach(x => lista.push(x));
+    } else lista.push({ attrs, inner, mult });
+  }
+  if (prof !== 0) desconhecido();
+  sobra(corpo.slice(fimAnt));
+  return lista;
+}
+
+// Regua do teste de "letras por linha" (1.4.0): uma linha de 32, uma de 42 e uma
+// de 48 letras, cada uma terminando no proprio numero. A linha que passar da
+// largura da impressora quebra no papel, e a loja diz ate onde saiu inteira.
+const REGUA_COLUNAS = [32, 42, 48];
+function linhaRegua(n) { return '-'.repeat(n - String(n).length) + n; }
+
 function montarBytes(vias, opcoes = {}) {
   const lista = (Array.isArray(vias) ? vias : [vias]).filter(v => v && v.corpo);
   if (!lista.length) throw new Error('sem vias para imprimir');
@@ -183,6 +233,14 @@ function montarBytes(vias, opcoes = {}) {
   if (opcoes.compacto) out.raw(ESC, 0x33, 26); else out.raw(ESC, 0x32);
   avancoMm(opcoes.margemTopo);
 
+  if (opcoes.regua) {
+    alinhar(1); negrito(true); out.texto('LETRAS POR LINHA'); out.lf(); negrito(false);
+    out.texto('Qual linha saiu inteira, sem quebrar?'); out.lf(); out.lf();
+    alinhar(0);
+    REGUA_COLUNAS.forEach(n => { out.texto(linhaRegua(n)); out.lf(); out.lf(); });
+    normal();
+  }
+
   lista.forEach((via, iv) => {
     if (iv > 0) {
       normal();
@@ -198,17 +256,9 @@ function montarBytes(vias, opcoes = {}) {
         out.lf();
       }
     }
-    // Texto fora de uma div ou div dentro de div: o cupom mudou de formato. Em vez
-    // de sumir com parte do pedido so no Direto, desiste e o Normal imprime.
-    const sobra = t => { if (textoDe(t).trim()) throw new Error('formato do cupom desconhecido'); };
-    const re = /<div([^>]*)>([\s\S]*?)<\/div>/gi;
-    let m, fimAnt = 0;
-    const corpo = String(via.corpo);
-    while ((m = re.exec(corpo))) {
-      sobra(corpo.slice(fimAnt, m.index)); fimAnt = re.lastIndex;
-      const a = atributos(m[1]);
-      const inner = m[2];
-      if (/<div\b/i.test(inner)) throw new Error('formato do cupom desconhecido');
+    for (const d of divsDe(String(via.corpo), 1, 0)) {
+      const a = atributos(d.attrs, d.mult);
+      const inner = d.inner;
       if (a.tem('feedpont') || a.tem('corte-pg') || a.tem('corte')) continue;
       normal();
       if (a.tem('sep')) { out.texto(linhaDe('-', COLS)); out.lf(); continue; }
@@ -255,7 +305,6 @@ function montarBytes(vias, opcoes = {}) {
       quebrar(texto, cols - recuo.length, comAcento).forEach(l => { out.texto(recuo + l); out.lf(); });
       if (a.tem('cat')) { normal(); out.texto(linhaDe('-', Math.min(COLS, Math.max(8, largura(texto, comAcento))))); out.lf(); }
     }
-    sobra(corpo.slice(fimAnt));
   });
 
   normal();
@@ -326,4 +375,4 @@ function previa(buf, colunas) {
   return linhas.join('\n');
 }
 
-module.exports = { montarBytes, opcoesDoCfg, previa, quebrar, largura };
+module.exports = { montarBytes, opcoesDoCfg, previa, quebrar, largura, REGUA_COLUNAS };

@@ -141,7 +141,11 @@ function criarPoller({ onLog = () => {}, onStatus = () => {}, onAlertas = () => 
       prefs = novo;
       prefsTs = Date.now();
       try { store.setViasLoja(prefs.impressao_vias); } catch (e) {}
+      try { store.setPrefsGuardadas(prefs); } catch (e) {}
     } catch (e) {
+      // 1.4.0: sem resposta logo ao abrir, usa o ultimo ajuste guardado no disco
+      // (cupom montado, margens...) em vez do cupom de sempre.
+      if (!prefs) { try { prefs = store.getPrefsGuardadas(); } catch (e2) { prefs = null; } }
       if (!prefs) prefs = {}; // segue com padrões
       onLog('aviso', 'Não consegui ler as preferências da loja agora, usando o último ajuste conhecido.');
     }
@@ -272,6 +276,10 @@ function criarPoller({ onLog = () => {}, onStatus = () => {}, onAlertas = () => 
       const vias = render.montarVias(direto.det, direto.papel.p, direto.papel.p, direto.escolha);
       const n = render.normalizarCfg(direto.papel.p) || {};
       const opcoes = escpos.opcoesDoCfg(n);
+      // 1.4.0: letras por linha escolhidas no teste (sem escolha: pela largura do papel)
+      const cols = store.getControle().colunas_direto;
+      if (cols) opcoes.colunas = cols;
+      if (direto.regua) opcoes.regua = true;
       const bytes = escpos.montarBytes(vias, opcoes);
       await printer.imprimirRaw(bytes, { deviceName: impressora, copies: copias, onLog: onLog });
       if (direto.papel.dados) {
@@ -486,7 +494,8 @@ function criarPoller({ onLog = () => {}, onStatus = () => {}, onAlertas = () => 
       const papel = prefsDoPapel();
       const html = render.montarDocumento(render.PEDIDO_EXEMPLO, papel.p, papel.p, escolha);
       onLog('info', 'Imprimindo cupom de teste' + (modo ? ' (modo ' + ({ direto: 'Direto', normal: 'Normal' })[modo] + ')' : '') + '...', { tipo: 'teste', impressora: cfg.impressora });
-      const direto = { det: render.PEDIDO_EXEMPLO, escolha, papel, modo };
+      // 1.4.0: o teste do Direto comeca com a regua de letras por linha
+      const direto = { det: render.PEDIDO_EXEMPLO, escolha, papel, modo, regua: modo === 'direto' };
       await imprimirComTentativas(html, cfg.impressora, cfg.copiasCozinha, papel.largura, papel.margemImpressora, direto);
       onLog('ok', 'Cupom de teste enviado. Confira se saiu certo na bobina.', { tipo: 'teste', impressora: cfg.impressora, dados: papel.dados });
       return direto.falhou ? { ok: true, direto_falhou: direto.falhou } : { ok: true };
@@ -629,7 +638,10 @@ function criarPoller({ onLog = () => {}, onStatus = () => {}, onAlertas = () => 
     emitirStatus();
   }
 
-  return { iniciar, parar, desligar, reiniciar, tick, imprimirTeste, imprimirManual, reimprimir, reimprimirUltimos, limparFila: limparFilaPublica, status, prefsImpressao,
+  // 1.4.0: nada imprimindo nem esperando para imprimir (hora segura de atualizar).
+  function ocioso() { return !ocupado && !fila.length && manualNaFila === 0; }
+
+  return { iniciar, parar, desligar, reiniciar, tick, imprimirTeste, imprimirManual, reimprimir, reimprimirUltimos, limparFila: limparFilaPublica, status, prefsImpressao, ocioso,
     estabId: () => (prefs && Number(prefs.id)) || 0, get conectado() { return conectado; } };
 }
 

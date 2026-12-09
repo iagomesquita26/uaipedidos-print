@@ -115,7 +115,23 @@ if (_cfg.vias !== 'auto') { _cfg.vias = 'auto'; salvarJson(ARQ_CFG, _cfg); }
 const lojaChave = () => String(_cfg.base || '') + '|' + String(_cfg.email || '').toLowerCase();
 const margemGuardada = () => !!(_estado.margemImp && _estado.margemImp.loja === lojaChave() && _estado.margemImp.v);
 let _controle = { bloqueado: false, pausar: false, versao_recomendada: '', alertas: null,
-  margem_impressora: margemGuardada(), loja_aberta: null, manter_acordado: null, modo_direto: false };
+  margem_impressora: margemGuardada(), loja_aberta: null, manter_acordado: null, modo_direto: false,
+  colunas_direto: 0, atualizacao: null };
+// 1.4.0: versao nova oferecida pelo servidor ({versao, auto, win:{url, sha256,
+// tamanho}, mac:{...}}). Fica so a parte deste sistema, e so se vier completa e no
+// formato certo; o endereco (mesmo site) e o arquivo sao conferidos de novo ao baixar.
+function atualizacaoValida(a) {
+  if (!a || typeof a !== 'object') return null;
+  const so = process.platform === 'win32' ? a.win : process.platform === 'darwin' ? a.mac : null;
+  if (!so || typeof so !== 'object') return null;
+  const versao = String(a.versao || '');
+  const url = String(so.url || '');
+  const sha256 = String(so.sha256 || '').toLowerCase();
+  const tamanho = Number(so.tamanho) || 0;
+  if (!/^\d+\.\d+\.\d+$/.test(versao) || !/^https:\/\//.test(url) || !/^[0-9a-f]{64}$/.test(sha256)) return null;
+  if (tamanho < 1024 * 1024 || tamanho > 600 * 1024 * 1024) return null;
+  return { versao, url, sha256, tamanho, auto: !!a.auto };
+}
 function setControle(c) {
   if (!c || typeof c !== 'object') return;
   _controle = {
@@ -132,6 +148,10 @@ function setControle(c) {
     manter_acordado: typeof c.manter_acordado === 'boolean' ? c.manter_acordado : null,
     // 1.3.0: modo Direto (ESC/POS) ligado para este computador. Desligado = Normal.
     modo_direto: !!c.modo_direto,
+    // 1.4.0: letras por linha no Direto escolhidas no teste (0 = pela largura do papel)
+    colunas_direto: [32, 42, 48].includes(Number(c.colunas_direto)) ? Number(c.colunas_direto) : 0,
+    // 1.4.0: versao nova para atualizar sozinho (null = nada a fazer)
+    atualizacao: atualizacaoValida(c.atualizacao),
   };
   if (_controle.margem_impressora !== margemGuardada()) {
     _estado.margemImp = { loja: lojaChave(), v: _controle.margem_impressora };
@@ -183,6 +203,27 @@ function marcarProcessado(id) {
   }
 }
 function pastaDados() { return DIR; }
+// 1.4.0: ultimas preferencias da loja que vieram do servidor (cupom montado,
+// largura, margens...). Se o programa abrir sem internet, o cupom sai como a
+// loja deixou, e nao no jeito de sempre. Uma por loja (endereco + e-mail).
+function setPrefsGuardadas(p) {
+  if (!p || typeof p !== 'object') return;
+  const novo = { loja: lojaChave(), p };
+  if (JSON.stringify(_estado.prefsLoja || null) === JSON.stringify(novo)) return;
+  _estado.prefsLoja = novo;
+  salvarJson(ARQ_ESTADO, _estado);
+}
+function getPrefsGuardadas() {
+  const g = _estado.prefsLoja;
+  return (g && g.loja === lojaChave() && g.p && typeof g.p === 'object') ? g.p : null;
+}
+// 1.4.0: atualizacao em andamento ({de, para, ts, tentativas}). Fica no disco
+// para o programa saber, ao abrir de novo, se a troca de versao deu certo.
+function getAtualizacao() { return (_estado.atualizacao && typeof _estado.atualizacao === 'object') ? { ..._estado.atualizacao } : null; }
+function setAtualizacao(a) {
+  if (a) _estado.atualizacao = { ...a }; else delete _estado.atualizacao;
+  salvarJson(ARQ_ESTADO, _estado);
+}
 function setViasLoja(v) {
   if (!['cozinha', 'motoboy', 'ambas'].includes(v) || _estado.viasLoja === v) return;
   _estado.viasLoja = v;
@@ -305,6 +346,7 @@ function cmdResultRemover(ids) {
 module.exports = {
   getConfig, setConfig, setSenha, getSenha, setToken, getToken, limparToken,
   getEstado, setLastSeen, jaProcessado, marcarProcessado, pastaDados, setViasLoja,
+  setPrefsGuardadas, getPrefsGuardadas, getAtualizacao, setAtualizacao,
   getAgenteId, teleAdicionar, teleLista, teleRemover, teleTamanho,
   setControle, getControle,
   cmdJaFeito, cmdMarcarFeito, cmdResultAdicionar, cmdResultLista, cmdResultRemover,

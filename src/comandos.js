@@ -131,6 +131,15 @@ async function executar(cmd) {
 
     case 'atualizar': {
       const r = ctx.atualizarAgora ? await ctx.atualizarAgora('comando') : { ok: false, erro: 'atualizacao indisponivel' };
+      // 1.4.0: atualizacao sozinha. Igual ao reiniciar: guarda o resultado, tenta
+      // mandar antes de fechar e so entao deixa o ajudante trocar a versao.
+      if (r && r.ok && typeof r.sair === 'function') {
+        store.cmdResultAdicionar({ id: Number(cmd.id), status: 'concluido', resultado: r.msg || 'Atualizando' });
+        encerrando = 'o programa foi atualizado antes';
+        try { if (ctx.telemetria) await ctx.telemetria.flush(true); } catch (e) {}
+        setTimeout(() => { try { r.sair(); } catch (e) {} }, 800);
+        return { jaRegistrado: true };
+      }
       return (r && r.ok)
         ? { status: 'concluido', resultado: r.msg || 'Atualizacao iniciada' }
         : { status: 'erro', resultado: (r && r.erro) || 'falha na atualizacao' };
