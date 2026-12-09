@@ -184,7 +184,11 @@ async function atualizarAgora(origem) {
   if (atualizador) {
     const r = await atualizador.agora(origem);
     if (r) {
-      if (r.ok && origem !== 'comando') r.sair();
+      if (r.ok && origem !== 'comando') {
+        // sair() espera terminar o que esta imprimindo; se desistir, o programa segue aberto
+        const saiu = await r.sair();
+        if (!saiu) return { ok: false, erro: 'nao deu para trocar agora; o programa continua na versao ' + app.getVersion() };
+      }
       return r;
     }
   }
@@ -426,7 +430,7 @@ function aoReceberControle(ctrl) {
   try {
     const rec = ctrl && ctrl.versao_recomendada;
     // 1.4.0: se vai atualizar sozinho, nao pede para ninguem baixar nada
-    const sozinho = !!(ctrl && ctrl.atualizacao && ctrl.atualizacao.auto && atualizador && !atualizador.podeTrocarSozinho());
+    const sozinho = !!(atualizador && atualizador.vaiTrocarSozinho());
     if (rec && !sozinho && versaoMaior(rec, app.getVersion()) && rec !== ultimaVersaoAvisada) {
       ultimaVersaoAvisada = rec;
       avisarNovaVersao(rec);

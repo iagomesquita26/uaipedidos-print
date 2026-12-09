@@ -134,10 +134,19 @@ async function executar(cmd) {
       // 1.4.0: atualizacao sozinha. Igual ao reiniciar: guarda o resultado, tenta
       // mandar antes de fechar e so entao deixa o ajudante trocar a versao.
       if (r && r.ok && typeof r.sair === 'function') {
+        // Para de pegar pedidos e espera a impressora antes de avisar o painel.
+        if (r.parar && !(await r.parar())) {
+          if (r.desistir) r.desistir();   // parar() ja voltou a monitorar
+          return { status: 'erro', resultado: 'impressora ocupada; tente de novo daqui a pouco' };
+        }
         store.cmdResultAdicionar({ id: Number(cmd.id), status: 'concluido', resultado: r.msg || 'Atualizando' });
         encerrando = 'o programa foi atualizado antes';
         try { if (ctx.telemetria) await ctx.telemetria.flush(true); } catch (e) {}
-        setTimeout(() => { try { r.sair(); } catch (e) {} }, 800);
+        setTimeout(() => {
+          Promise.resolve().then(() => r.sair())
+            .then(ok => { if (!ok) encerrando = ''; })
+            .catch(() => { encerrando = ''; });
+        }, 800);
         return { jaRegistrado: true };
       }
       return (r && r.ok)

@@ -14,7 +14,9 @@
  *   2. confere tamanho e assinatura. Qualquer diferenca: apaga e fica na versao atual;
  *   3. grava no disco "atualizando de X para Y" e fecha o programa;
  *   4. um ajudante pequeno (fora do programa) espera ele fechar, instala e abre de novo.
- *      Windows: o instalador de sempre, em modo silencioso.
+ *      Windows: o instalador de sempre, em modo silencioso, na mesma pasta. O ajudante
+ *      e um script do PowerShell sem janela; ele confere se o programa existe antes
+ *      de abrir e, se a primeira instalacao falhar, tenta mais uma vez.
  *      Mac: abre o .dmg, copia o app novo ao lado, troca com o antigo e, se a troca
  *      falhar, devolve o antigo.
  *   5. ao abrir, o programa ve se a versao mudou e registra se deu certo ou nao.
@@ -34,6 +36,7 @@ const ENTRE_TENTATIVAS_MS = 6 * 60 * 60 * 1000;
 const MAX_TENTATIVAS = 3;
 const BAIXAR_PRAZO_MS = 10 * 60 * 1000;
 const FILA_PRAZO_MS = 3 * 60 * 1000;         // "Atualizar agora": espera a fila esvaziar ate 3 min
+const PARAR_PRAZO_MS = 2 * 60 * 1000;        // antes de fechar: termina o que esta imprimindo
 const ARG_APOS = '--apos-atualizar';
 
 function criarAtualizador({ app, store, getPoller, registrarLog, versaoMaior }) {
@@ -87,10 +90,18 @@ function criarAtualizador({ app, store, getPoller, registrarLog, versaoMaior }) 
 
   async function baixar(a) {
     if (!enderecoSeguro(a.url)) throw new Error('endereco da versao nova fora do site da loja');
-    const pasta = path.join(app.getPath('temp'), 'uaipedidos-print-atualizacao');
+    // Uma pasta por tentativa: limpar sobras nunca apaga o arquivo de uma troca em andamento.
+    const raiz = app.getPath('temp');
+    try {
+      fs.readdirSync(raiz).filter(f => /^uaipedidos-print-atualizacao/.test(f)).forEach(f => {
+        try {
+          const c = path.join(raiz, f);
+          if (Date.now() - fs.statSync(c).mtimeMs > 60 * 60 * 1000 || f === 'uaipedidos-print-atualizacao') fs.rmSync(c, { recursive: true, force: true });
+        } catch (e) {}
+      });
+    } catch (e) {}
+    const pasta = path.join(raiz, 'uaipedidos-print-atualizacao-' + Date.now());
     fs.mkdirSync(pasta, { recursive: true });
-    // limpa sobras de tentativas antigas
-    try { fs.readdirSync(pasta).forEach(f => { try { fs.rmSync(path.join(pasta, f), { recursive: true, force: true }); } catch (e) {} }); } catch (e) {}
     const nome = 'UaiPedidos-Print-' + a.versao + (process.platform === 'win32' ? '-setup.exe' : '.dmg');
     const destino = path.join(pasta, nome);
     const ctl = new AbortController();
@@ -111,23 +122,24 @@ function criarAtualizador({ app, store, getPoller, registrarLog, versaoMaior }) 
     return { pasta, arquivo: destino };
   }
 
-  // Ajudante do Windows: so texto simples no arquivo; os caminhos (que podem ter
-  // acento) vao como argumentos. Espera o programa fechar, instala em silencio e
-  // abre o programa de novo (o novo, ou o antigo se o instalador falhar).
+  // Ajudante do Windows (PowerShell, sem janela): so texto simples no arquivo; os
+  // caminhos (que podem ter acento e espaco) vao como parametros. Espera o programa
+  // fechar (passado 1 minuto, fecha a forca), instala em silencio na mesma pasta e
+  // abre o programa de novo (o novo, ou o antigo se o instalador falhar). Se o
+  // programa sumiu (instalador parou no meio), tenta instalar mais uma vez.
   const AJUDANTE_WIN = [
-    '@echo off',
-    'set n=0',
-    ':espera',
-    'tasklist /FI "PID eq %~3" 2>nul | find "%~3" >nul || goto instalar',
-    'set /a n+=1',
-    'if %n% geq 60 goto instalar',
-    'ping -n 2 127.0.0.1 >nul',
-    'goto espera',
-    ':instalar',
-    'ping -n 2 127.0.0.1 >nul',
-    '"%~1" /S',
-    'ping -n 3 127.0.0.1 >nul',
-    'start "" "%~2" ' + ARG_APOS,
+    'param([string]$Setup, [string]$Exe, [int]$AppPid)',
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    'for ($i = 0; $i -lt 60; $i++) { if (-not (Get-Process -Id $AppPid -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Seconds 1 }',
+    'if (Get-Process -Id $AppPid -ErrorAction SilentlyContinue) { Stop-Process -Id $AppPid -Force; Start-Sleep -Seconds 2 }',
+    'Start-Sleep -Seconds 1',
+    '$Pasta = Split-Path -Parent $Exe',
+    'for ($t = 0; $t -lt 2; $t++) {',
+    "  try { Start-Process -FilePath $Setup -ArgumentList @('--updated', '/S', ('/D=' + $Pasta)) -Wait } catch {}",
+    '  Start-Sleep -Seconds 2',
+    '  if (Test-Path -LiteralPath $Exe) { break }',
+    '}',
+    "if (Test-Path -LiteralPath $Exe) { Start-Process -FilePath $Exe -ArgumentList '" + ARG_APOS + "' }",
     '',
   ].join('\r\n');
 
@@ -137,39 +149,64 @@ function criarAtualizador({ app, store, getPoller, registrarLog, versaoMaior }) 
     '#!/bin/sh',
     'DMG="$1"; APP="$2"; PID="$3"',
     'n=0; while kill -0 "$PID" 2>/dev/null && [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done',
+    'if kill -0 "$PID" 2>/dev/null; then kill -9 "$PID" 2>/dev/null; sleep 2; fi',
+    'VELHO="$APP.velho-$$"',
     'MNT=$(mktemp -d /tmp/uaipedidos-print.XXXXXX)',
     'if hdiutil attach -nobrowse -noautoopen -readonly -mountpoint "$MNT" "$DMG" >/dev/null 2>&1; then',
     '  SRC=$(ls -d "$MNT"/*.app 2>/dev/null | head -n 1)',
     '  if [ -n "$SRC" ] && rm -rf "$APP.novo" && ditto "$SRC" "$APP.novo"; then',
-    '    rm -rf "$APP.velho"',
-    '    if mv "$APP" "$APP.velho"; then',
-    '      if mv "$APP.novo" "$APP"; then rm -rf "$APP.velho"; else mv "$APP.velho" "$APP"; fi',
+    '    if mv "$APP" "$VELHO"; then',
+    '      if mv "$APP.novo" "$APP"; then rm -rf "$VELHO"; else mv "$VELHO" "$APP"; fi',
     '    fi',
     '  fi',
     '  rm -rf "$APP.novo"',
     '  hdiutil detach "$MNT" -quiet >/dev/null 2>&1 || hdiutil detach "$MNT" -force -quiet >/dev/null 2>&1',
     'fi',
     'rmdir "$MNT" 2>/dev/null',
-    'if [ ! -d "$APP" ] && [ -d "$APP.velho" ]; then mv "$APP.velho" "$APP"; fi',
+    'if [ ! -d "$APP" ] && [ -d "$VELHO" ]; then mv "$VELHO" "$APP"; fi',
     'xattr -dr com.apple.quarantine "$APP" 2>/dev/null',
     'open "$APP" --args ' + ARG_APOS,
     '',
   ].join('\n');
 
+  // Solta o ajudante e so responde true depois que ele de fato comecou (sem isso o
+  // programa fecharia e ninguem o abriria de novo).
   function soltarAjudante(baixado) {
-    const a = alvo();
-    if (process.platform === 'win32') {
-      const script = path.join(baixado.pasta, 'atualizar.cmd');
-      fs.writeFileSync(script, AJUDANTE_WIN, 'ascii');
-      const filho = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/c', script, baixado.arquivo, a.exe, String(process.pid)],
-        { detached: true, stdio: 'ignore', windowsHide: true });
-      filho.unref();
-      return;
-    }
-    const script = path.join(baixado.pasta, 'atualizar.sh');
-    fs.writeFileSync(script, AJUDANTE_MAC, { mode: 0o755 });
-    const filho = spawn('/bin/sh', [script, baixado.arquivo, a.appDir, String(process.pid)], { detached: true, stdio: 'ignore' });
-    filho.unref();
+    return new Promise(resolve => {
+      let filho;
+      try {
+        const a = alvo();
+        if (process.platform === 'win32') {
+          const script = path.join(baixado.pasta, 'atualizar.ps1');
+          fs.writeFileSync(script, AJUDANTE_WIN, 'ascii');
+          const ps = path.join(process.env.SystemRoot || 'C:\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+          filho = spawn(ps, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', script,
+            '-Setup', baixado.arquivo, '-Exe', a.exe, '-AppPid', String(process.pid)],
+            { detached: true, stdio: 'ignore', windowsHide: true });
+        } else {
+          const script = path.join(baixado.pasta, 'atualizar.sh');
+          fs.writeFileSync(script, AJUDANTE_MAC, { mode: 0o755 });
+          filho = spawn('/bin/sh', [script, baixado.arquivo, a.appDir, String(process.pid)], { detached: true, stdio: 'ignore' });
+        }
+      } catch (e) { resolve(false); return; }
+      filho.once('spawn', () => { try { filho.unref(); } catch (e) {} resolve(true); });
+      filho.once('error', () => resolve(false));
+    });
+  }
+
+  // Para de pegar pedidos e espera terminar o que esta imprimindo. Se nao terminar
+  // a tempo, volta a monitorar e devolve false (a troca fica para depois).
+  async function pararPedidos() {
+    const p = getPoller();
+    if (!p) return true;
+    try { if (p.parar) p.parar(); } catch (e) {}
+    if (await esperarFila(PARAR_PRAZO_MS)) return true;
+    try { if (p.iniciar) p.iniciar(); } catch (e) {}
+    return false;
+  }
+  function voltarPedidos() {
+    const p = getPoller();
+    try { if (p && p.iniciar) p.iniciar(); } catch (e) {}
   }
 
   // Faz a troca de versao. Devolve { ok, msg, sair } ou { ok:false, erro }.
@@ -178,22 +215,44 @@ function criarAtualizador({ app, store, getPoller, registrarLog, versaoMaior }) 
     const motivo = podeTrocarSozinho();
     if (motivo) return { ok: false, erro: 'Atualizacao automatica indisponivel neste computador: ' + motivo + '.' };
     const ant = store.getAtualizacao();
+    // So a troca automatica gasta as tentativas (o "Atualizar agora" e livre).
     const tentativas = (ant && ant.para === a.versao) ? (Number(ant.tentativas) || 0) : 0;
+    const novasTent = origem === 'automatica' ? tentativas + 1 : tentativas;
     log('info', 'Baixando a versao ' + a.versao + ' do UaiPedidos Print (' + origem + ')...');
     let baixado;
     try { baixado = await baixar(a); }
     catch (e) {
-      store.setAtualizacao({ de: app.getVersion(), para: a.versao, ts: Date.now(), tentativas: tentativas + 1, erro: String(e.message || e).slice(0, 200), fase: 'download' });
+      store.setAtualizacao({ de: app.getVersion(), para: a.versao, ts: Date.now(), tentativas: novasTent, erro: String(e.message || e).slice(0, 200), fase: 'download' });
       throw e;
     }
     log('ok', 'Versao ' + a.versao + ' baixada e conferida. O programa vai fechar e abrir de novo sozinho em cerca de 1 minuto.');
+    let saindo = false;
     return {
       ok: true,
       msg: 'Atualizando para a versao ' + a.versao + '. O programa fecha e abre de novo sozinho em cerca de 1 minuto.',
-      sair: () => {
-        store.setAtualizacao({ de: app.getVersion(), para: a.versao, ts: Date.now(), tentativas: tentativas + 1, fase: 'instalando', origem });
-        soltarAjudante(baixado);
+      // Para de pegar pedidos e espera a impressora (false: ficou ocupada demais).
+      parar: pararPedidos,
+      // Desiste da troca (quem chamou parar() e ela deu false): libera para tentar de novo.
+      desistir: () => { emCurso = false; },
+      // Fecha e deixa o ajudante trocar. Devolve false se nao deu (o programa segue aberto).
+      sair: async () => {
+        if (saindo) return true;
+        saindo = true;
+        if (!(await pararPedidos())) {
+          saindo = false; emCurso = false;
+          log('info', 'Impressora ocupada: a troca para a versao ' + a.versao + ' fica para depois.');
+          return false;
+        }
+        store.setAtualizacao({ de: app.getVersion(), para: a.versao, ts: Date.now(), tentativas: novasTent, fase: 'instalando', origem });
+        if (!(await soltarAjudante(baixado))) {
+          store.setAtualizacao({ de: app.getVersion(), para: a.versao, ts: Date.now(), tentativas: novasTent, fase: 'falhou', origem });
+          log('erro', 'Nao deu para iniciar a troca de versao. O programa continua na versao ' + app.getVersion() + '.');
+          saindo = false; emCurso = false;
+          voltarPedidos();
+          return false;
+        }
         setTimeout(() => { try { app.isQuitting = true; app.quit(); } catch (e) {} }, 300);
+        return true;
       },
     };
   }
@@ -215,14 +274,18 @@ function criarAtualizador({ app, store, getPoller, registrarLog, versaoMaior }) 
     if (!a || podeTrocarSozinho()) return null;
     if (emCurso) return { ok: false, erro: 'atualizacao ja em andamento' };
     emCurso = true;
+    let r = null;
     try {
-      if (!(await esperarFila(FILA_PRAZO_MS))) return { ok: false, erro: 'impressora ocupada ha mais de 3 minutos; tente de novo daqui a pouco' };
-      return await preparar(a, origem);
+      if (!(await esperarFila(FILA_PRAZO_MS))) return (r = { ok: false, erro: 'impressora ocupada ha mais de 3 minutos; tente de novo daqui a pouco' });
+      return (r = await preparar(a, origem));
     } catch (e) {
       const erro = String((e && e.message) || e).slice(0, 300);
       log('erro', 'Falha ao atualizar: ' + erro + '. O programa continua na versao ' + app.getVersion() + '.');
-      return { ok: false, erro };
-    } finally { emCurso = false; }
+      return (r = { ok: false, erro });
+    } finally {
+      // Com a troca pronta, segue "em curso" ate fechar (sair() libera se desistir).
+      if (!(r && r.ok)) emCurso = false;
+    }
   }
 
   // Automatico: chamado a cada minuto.
@@ -246,11 +309,21 @@ function criarAtualizador({ app, store, getPoller, registrarLog, versaoMaior }) 
       const r = await preparar(a, 'automatica');
       // conferido de novo depois do download: a loja pode ter aberto no meio
       const c2 = store.getControle();
-      if (c2.loja_aberta !== false || (p.ocioso && !p.ocioso())) { log('info', 'Loja abriu durante o download: a troca de versao fica para quando fechar.'); return; }
-      if (r && r.ok) r.sair();
+      if (c2.loja_aberta !== false || (p.ocioso && !p.ocioso())) { log('info', 'Loja abriu durante o download: a troca de versao fica para quando fechar.'); emCurso = false; return; }
+      if (r && r.ok) { await r.sair(); return; }   // sair() libera emCurso se desistir
     } catch (e) {
       log('erro', 'Falha na atualizacao automatica: ' + String((e && e.message) || e).slice(0, 300) + '. O programa continua na versao ' + app.getVersion() + '.');
-    } finally { emCurso = false; }
+    }
+    emCurso = false;
+  }
+
+  // Vai trocar sozinho? (para nao mostrar o aviso "baixe a versao nova" a toa)
+  function vaiTrocarSozinho() {
+    const a = oferta();
+    if (!a || !a.auto || podeTrocarSozinho()) return false;
+    const ant = store.getAtualizacao();
+    if (ant && ant.para === a.versao && ((Number(ant.tentativas) || 0) >= MAX_TENTATIVAS || ant.fase === 'falhou')) return false;
+    return true;
   }
 
   // Ao abrir: a troca anterior deu certo?
@@ -267,7 +340,7 @@ function criarAtualizador({ app, store, getPoller, registrarLog, versaoMaior }) 
     }
   }
 
-  return { agora, talvez, conferirAoAbrir, podeTrocarSozinho, ARG_APOS };
+  return { agora, talvez, conferirAoAbrir, podeTrocarSozinho, vaiTrocarSozinho, ARG_APOS };
 }
 
 module.exports = { criarAtualizador, ARG_APOS };

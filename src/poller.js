@@ -639,7 +639,7 @@ function criarPoller({ onLog = () => {}, onStatus = () => {}, onAlertas = () => 
   }
 
   // 1.4.0: nada imprimindo nem esperando para imprimir (hora segura de atualizar).
-  function ocioso() { return !ocupado && !fila.length && manualNaFila === 0; }
+  function ocioso() { return !ocupado && !rodando && !fila.length && manualNaFila === 0; }
 
   return { iniciar, parar, desligar, reiniciar, tick, imprimirTeste, imprimirManual, reimprimir, reimprimirUltimos, limparFila: limparFilaPublica, status, prefsImpressao, ocioso,
     estabId: () => (prefs && Number(prefs.id)) || 0, get conectado() { return conectado; } };
